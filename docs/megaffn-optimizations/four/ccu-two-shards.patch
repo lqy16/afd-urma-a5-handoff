@@ -1,0 +1,322 @@
+--- a/csrc/npu/deep_gemm/afd_deep_gemm/include/deep_gemm/async_attn_send.hpp
++++ b/csrc/npu/deep_gemm/afd_deep_gemm/include/deep_gemm/async_attn_send.hpp
+@@ -14,25 +14,24 @@
+ // contiguous X and scale ranges. Never share queues between DBO slots.
+ constexpr PipeEvent<PIPE_MTE3, PIPE_S> kDescriptorDone{0};
+ __aicore__ inline void scatter_inputs(layout::SymBuffer sym, uint32_t slot, uint64_t tag,
+                                      uint32_t core, __gm__ void* channels) {
+-    if (core >= kAttention-1)
++    if (core != 0)
+         return;
+-    const uint32_t d = core + 1;
++    constexpr uint32_t d = 1;
+     const uint32_t n = rows(tag), count = band_rows(n, d);
+     if (count == 0)
+         return;
+-    const uint32_t begin = first_row(n, d), row = core * kBandRows;
+-    const uint32_t target = (sym.rank_idx + d) % kAttention;
++    const uint32_t begin = first_row(n, d), row = 0;
++    const uint32_t target = dg_pair27::target(sym.rank_idx);
+     constexpr uint32_t sf_bytes = kA.config.num_input_sf_pairs * sizeof(int16_t);
+     const auto base = local_base(sym);
+     const auto off = slot_offset(slot);
+     const auto input = base + off;
+     // Nova already registers all eight peers. The first three entries in each
+     // full peer group are the other A ranks. Use a separate group per slot.
+     static_assert(kSlots * (kWorld - 1) <= kNumAICores);
+-    const uint32_t peer_idx = target < sym.rank_idx ? target : target - 1;
+-    const uint32_t jetty_idx = slot * (kWorld - 1) + peer_idx;
++    const uint32_t jetty_idx = dg_pair27::channel_index(sym.rank_idx, slot);
+     using State = urma::State<kAttention>;
+     constexpr uint32_t desc = aligned(static_cast<uint32_t>(sizeof(State)), 64u);
+     auto state = reinterpret_cast<__ubuf__ State*>(static_cast<uint64_t>(0));
+     auto wqes = reinterpret_cast<__ubuf__ uint64_t*>(static_cast<uint64_t>(desc));
+--- a/csrc/npu/deep_gemm/afd_deep_gemm/include/deep_gemm/layout/async_mega.hpp
++++ b/csrc/npu/deep_gemm/afd_deep_gemm/include/deep_gemm/layout/async_mega.hpp
+@@ -78,25 +78,27 @@
+ template <uint32_t CP>
+ inline constexpr uint64_t kInboxOffset = kStart + kF<CP>.num_aligned_bytes;
+ template <uint32_t CP>
+ inline constexpr uint64_t kFBytes = kInboxOffset<CP> + kLanes * sizeof(Inbox);
+-// Send retains the original input for the shared expert. The other three A
+-// ranks write disjoint FP8 + SF bands into this slot's unused routed scratch.
+-// Combine and shared-expert buffers are not part of the scratch region.
+-static_assert(kAttention == 4 && kCapacity % kAttention == 0);
+-constexpr uint32_t kBandRows = kCapacity / kAttention;
+-constexpr uint32_t kForeignRows = kBandRows * (kAttention - 1);
++// Keep the full original three-quarter scratch allocation. The new
++// remote half starts at its beginning. Neither slot nor region moves.
++static_assert(kAttention == dg_pair27::partners && kWorld == 8 && kSlots == 2);
++static_assert(kCapacity % kAttention == 0);
++constexpr uint32_t kBandRows = kCapacity / dg_pair27::bands;
++constexpr uint32_t kForeignRows = (kCapacity / kAttention) * (kAttention - 1);
++static_assert(kForeignRows >= kBandRows);
+ struct InputLocation {
+     uint32_t lane, row;
+ };
+ constexpr uint32_t kBandRoutes = kBandRows * kTopK;
++static_assert(2u * kBandRoutes == kRoutes);
+ static_assert(__builtin_offsetof(Control, mail) == 0);
+ static_assert(kOwners == dg_return::owners && kSlots == dg_return::slots && kAttention == dg_return::peers + 1);
+ // Dispatch and Combine have the same physical owner and DBO slot.
+ constexpr __aicore__ InputLocation input_location(uint32_t source, uint32_t token, uint32_t n) {
+     const uint32_t d = band_of(token, n);
+-    return {(source + d * kSlots) % kLanes,
+-            d ? (d - 1) * kBandRows + token - first_row(n, d) : token};
++    const uint32_t holder = dg_pair27::owner(source / kSlots, d);
++    return {holder * kSlots + source % kSlots, token - first_row(n, d)};
+ }
+ struct ForeignInput {
+     uint64_t end;
+     layout::Workspace::FP8Buffer acts;
+--- a/csrc/npu/deep_gemm/afd_deep_gemm/include/deep_gemm/layout/shard.hpp
++++ b/csrc/npu/deep_gemm/afd_deep_gemm/include/deep_gemm/layout/shard.hpp
+@@ -1,18 +1,18 @@
+ #pragma once
+ #include <deep_gemm/common.hpp>
++#include <deep_gemm/layout/two_band.hpp>
+ 
+ namespace deep_gemm::mega_moe::split {
+-// For any n, ceil(d*n/4) is the first token sent to (origin+d)%4.
+-// d selects a fixed physical band even for unequal live lengths and epochs.
++// Two contiguous bands. The larger half stays local for odd lengths.
+ constexpr __aicore__ uint32_t first_row(uint32_t n, uint32_t d) {
+-    return (n * d + 3u) / 4u;
++    return dg_pair27::first(n,d);
+ }
+ constexpr __aicore__ uint32_t band_rows(uint32_t n, uint32_t d) {
+     return first_row(n, d+1) - first_row(n, d);
+ }
+ constexpr __aicore__ uint32_t band_of(uint32_t token, uint32_t n) {
+-    return (token >= first_row(n, 1)) + (token >= first_row(n, 2)) + (token >= first_row(n, 3));
++    return token >= first_row(n, 1) ? 1u : 0u;
+ }
+ constexpr __aicore__ uint32_t band_result(uint32_t token, uint32_t n, uint32_t d, uint32_t expert_slot) {
+     return expert_slot * band_rows(n, d) + token - first_row(n, d);
+ }
+--- /dev/null
++++ b/csrc/npu/deep_gemm/afd_deep_gemm/include/deep_gemm/layout/two_band.hpp
+@@ -0,0 +1,38 @@
++#pragma once
++#include <stdint.h>
++
++// Scalar geometry shared by the device headers and the host CCU submitter.
++// The communication group still has four A ranks. Logical band number 1 is
++// always carried at physical rank +2 and uses the original slot number.
++#ifdef __CCE__
++#define DG_PAIR_FN __aicore__
++#else
++#define DG_PAIR_FN
++#endif
++namespace dg_pair27 {
++constexpr uint32_t partners = 4;
++constexpr uint32_t shift = 2;
++constexpr uint32_t channel = shift - 1;
++constexpr uint32_t bands = 2;
++
++constexpr DG_PAIR_FN uint32_t target(uint32_t rank) {
++    return (rank + shift) % partners;
++}
++constexpr DG_PAIR_FN uint32_t split(uint32_t n) {
++    return (n + 1u) / bands;
++}
++constexpr DG_PAIR_FN uint32_t remote_rows(uint32_t n) {
++    return n - split(n);
++}
++constexpr DG_PAIR_FN uint32_t first(uint32_t n, uint32_t d) {
++    return d == 0 ? 0u : (d == 1 ? split(n) : n);
++}
++constexpr DG_PAIR_FN uint32_t owner(uint32_t rank, uint32_t d) {
++    return d ? target(rank) : rank;
++}
++constexpr DG_PAIR_FN uint32_t channel_index(uint32_t rank, uint32_t slot) {
++    const uint32_t other = target(rank);
++    return slot * 7u + (other < rank ? other : other - 1u);
++}
++} // namespace dg_pair27
++#undef DG_PAIR_FN
+--- a/csrc/npu/deep_gemm/afd_deep_gemm/mega/async_mega.py
++++ b/csrc/npu/deep_gemm/afd_deep_gemm/mega/async_mega.py
+@@ -103,9 +103,9 @@
+             source_order = os.environ.get("AFD_DG_SOURCE_ORDER", "interleaved")
+         transport = selected_transport(combine_transport)
+         self.ffn_profile = profile_enabled()
+         config = [
+-            3 + int(self.ffn_profile),
++            33 + int(self.ffn_profile),  # Internal two-band layout, version 33/34
+             width if type(width) is int and width in (1, 2, 4) else 0,
+             SOURCE_ORDERS.index(source_order) + 1
+             if source_order in SOURCE_ORDERS
+             else 0,
+--- a/csrc/npu/deep_gemm/aicpu/ccu.cpp
++++ b/csrc/npu/deep_gemm/aicpu/ccu.cpp
+@@ -8,8 +8,9 @@
+ #include <hcomm/hcomm_res.h>
+ #include <hccl/hccl_res.h>
+ #include <deep_gemm/layout/return_wire.hpp>
+ #include "ccu_kernel.hpp"
++#include "two_packet.hpp"
+ #include <cstdio>
+ #include <memory>
+ 
+ using namespace dg_return;
+@@ -92,9 +93,9 @@
+     auto& h=svc.links[slot];
+     h.thread=thread;
+     CommLink* links=nullptr;
+     uint32_t count=0;
+-    CHECK(HcclRankGraphGetLinks(comm,0,rank,other,&links,&count));
++    CHECK(HcclRankGraphGetLinks(comm,1,rank,other,&links,&count));
+     unsigned j=0;
+     while (j<count && links[j].linkAttr.linkProtocol!=COMM_PROTOCOL_UBC_CTP) ++j;
+     if (j==count) return -4;
+     HcclChannelDesc desc{};
+@@ -165,40 +166,21 @@
+     if (!serv || s>=slots || !stream || serv->streams[s]!=stream) return -1;
+     const auto& p=serv->p;
+     const uint32_t n=tag&p.mask;
+     if (n>p.capacity || !(tag>>32)) return -2;
++// Each A rank is paired with exactly one peer. setup() puts the +2
++    // peer in channel[1]. Its reply occupies logical band 1, not band 2.
++    static_assert(words == dg_pair27::words && fields == dg_pair27::fields);
++    dg_pair27::Transfer t{};
++    if (!dg_pair27::plan(p, s, n, t)) return -3;
++    auto& h=serv->links[s];
++    constexpr unsigned i=dg_pair27::channel;
+     Command gate{p.base,tag,s,0,poll_us,timeout_s};
+     CHECK(DgLaunchShardReturn(&gate,sizeof(gate),stream));
+-    const uint64_t band=uint64_t(p.capacity/4)*p.row_bytes;
+-    auto& h=serv->links[s];
+-    uint64_t task[words]={serv->key};
+-    for (unsigned i=0;i<peers;++i) {
+-        const unsigned d=i+1;
+-        const uint32_t len=((d+1)*n+3)/4-(d*n+3)/4;
+-        const uint64_t bytes=uint64_t(len)*p.row_bytes;
+-        const uint64_t src=p.output[s]+d*band, dst=p.stage[s]+i*band;
+-        if (src+bytes>p.region_bytes || dst+bytes>p.region_bytes) return -3;
+-        task[1+i*fields]=p.base+dst;
+-        task[2+i*fields]=h.remote[i]+src;
+-        task[3+i*fields]=h.remote_key[i];
+-        task[4+i*fields]=bytes;
+-    }
+-    // Keep a single READ below 256 MiB even for large prefill windows.
+-    constexpr uint64_t limit=240ull*1024*1024;
+-    const uint64_t span=uint64_t((n+3)/4)*p.row_bytes;
+-    for (uint64_t off=0; n>1 && off<span; off+=limit) {
+-        uint64_t packet[words]={serv->key};
+-        for (unsigned i=0;i<peers;++i) {
+-            const auto idx=i*fields;
+-            const auto available=task[4+idx];
+-            if (off>=available) continue;
+-            const auto remaining=available-off;
+-            packet[1+idx]=task[1+idx]+off;
+-            packet[2+idx]=task[2+idx]+off;
+-            packet[3+idx]=task[3+idx];
+-            packet[4+idx]=remaining>limit ? limit : remaining;
+-        }
+-        CHECK(HcommCcuKernelLaunch(h.thread,h.kernel,packet,words));
++    for (uint64_t off=0; off<t.bytes; off+=dg_pair27::chunk_limit) {
++        uint64_t args[words];
++        dg_pair27::packet(t,off,serv->key,p.base,h.remote[i],h.remote_key[i],args);
++        CHECK(HcommCcuKernelLaunch(h.thread,h.kernel,args,words));
+     }
+     gate.complete=1;
+     CHECK(DgLaunchShardReturn(&gate,sizeof(gate),stream));
+     return 0;
+--- /dev/null
++++ b/csrc/npu/deep_gemm/aicpu/two_packet.hpp
+@@ -0,0 +1,42 @@
++#pragma once
++#include <deep_gemm/layout/return_wire.hpp>
++#include <deep_gemm/layout/two_band.hpp>
++
++// CPU-only, included from aicpu/ccu.cpp. Keep exactly the old 13 CCU words.
++// Never multiply the peer channel index by the logical half-band stride.
++namespace dg_pair27 {
++constexpr uint64_t chunk_limit = 240ull * 1024 * 1024;
++constexpr unsigned fields = 4, words = 1 + fields * dg_return::peers;
++static_assert(dg_return::peers == 3 && channel < dg_return::peers);
++static_assert(dg_return::slots == 2 && dg_return::owners == 4);
++
++struct Transfer {
++    uint64_t src, dst, bytes;
++};
++inline bool plan(const dg_return::Params& p, uint32_t slot, uint32_t n, Transfer& t) {
++    if (slot >= dg_return::slots || !p.capacity || p.capacity > 65536 ||
++        p.capacity % partners != 0 || n > p.capacity || p.row_bytes != 6u * 5120u * 2u)
++        return false;
++    const uint64_t half = uint64_t(p.capacity / bands) * p.row_bytes;
++    const uint64_t start = p.output[slot];
++    const uint64_t stage = p.stage[slot];
++    const uint64_t size = p.region_bytes;
++    if (start > size || 2 * half > size - start ||
++        stage > size || half > size - stage) return false;
++    t = {start + half, stage, uint64_t(remote_rows(n)) * p.row_bytes};
++    return t.bytes <= half;
++}
++
++inline void packet(const Transfer& t, uint64_t off, uint64_t dst_key, uint64_t local_base,
++                   uint64_t remote_base, uint64_t src_key, uint64_t (&args)[words]) {
++    for (unsigned k=0; k<words; ++k) args[k] = 0;
++    args[0] = dst_key;
++    if (off >= t.bytes) return;
++    constexpr unsigned index = 1 + channel * fields;
++    args[index] = local_base + t.dst + off;
++    args[index+1] = remote_base + t.src + off;
++    args[index+2] = src_key;
++    const uint64_t left = t.bytes - off;
++    args[index+3] = left > chunk_limit ? chunk_limit : left;
++}
++} // namespace dg_pair27
+--- a/csrc/npu/deep_gemm/check_four.cpp
++++ b/csrc/npu/deep_gemm/check_four.cpp
+@@ -6,19 +6,19 @@
+ 
+ int main() {
+     static_assert(kSlots == 2 && kAttention == 4 && kTopK == 6);
+     static_assert(kCapacity != 4096 || (kInlineStage && kBytes == 1110ull * 1024 * 1024));
+-    static_assert(kStageBytes == uint64_t(kBandRoutes) * 3 * kHidden * 2);
++    static_assert(kStageBytes == uint64_t(kForeignRows) * kTopK * kHidden * 2);
+     for (unsigned n = 0; n <= kCapacity; ++n) {
+         unsigned total = 0;
+-        for (unsigned d = 0; d < 4; ++d) {
++        for (unsigned d = 0; d < 2; ++d) {
+             const auto length = band_rows(n,d);
+             assert(length <= kBandRows && first_row(n,d) == total);
+-            assert(length == ((d+1)*n+3)/4 - (d*n+3)/4);
++            assert(length == ((d+1)*n+1)/2 - (d*n+1)/2);
+             total += length;
+             unsigned sources = 0;
+             for (unsigned shard = 0; shard < 4; ++shard)
+-                sources |= 1u << ((shard + 4 - d) % 4);
++                sources |= 1u << ((shard + 4 - d*2) % 4);
+             assert(sources == 15);
+         }
+         assert(total == n);
+         for (unsigned token = 0; token < n; ++token) {
+--- a/csrc/npu/deep_gemm/check_input_shards.cpp
++++ b/csrc/npu/deep_gemm/check_input_shards.cpp
+@@ -15,10 +15,10 @@
+     for (unsigned test = 0; test <= kCapacity; ++test) {
+         std::array<unsigned, kLanes> lengths{};
+         for (unsigned src = 0; src < kLanes; ++src) {
+             const unsigned n = lengths[src] = (test + src * 257) % (kCapacity + 1);
+-            for (unsigned d = 1; d < kAttention; ++d) {
+-                const unsigned dest = ((src / kSlots + d) % kAttention) * kSlots + src % kSlots;
++            for (unsigned d = 1; d < 2; ++d) {
++                const unsigned dest = ((src / kSlots + 2) % kAttention) * kSlots + src % kSlots;
+                 const auto begin = first_row(n,d);
+                 assert(band_rows(n,d) <= kBandRows);
+                 for (unsigned j = 0; j < band_rows(n,d); ++j)
+                     bands[dest][(d - 1) * kBandRows + j] = src * kCapacity + begin + j;
+@@ -27,9 +27,9 @@
+         for (unsigned src = 0; src < kLanes; ++src) {
+             for (unsigned i = 0; i < lengths[src]; ++i) {
+                 const auto loc = input_location(src, i, lengths[src]);
+                 assert(loc.lane < kLanes && loc.lane % kSlots == src % kSlots);
+-                if (i < (lengths[src]+3)/4) {
++                if (i < (lengths[src]+1)/2) {
+                     assert(loc.lane == src && loc.row == i);
+                 } else {
+                     assert(loc.lane != src && loc.row < kForeignRows);
+                     assert(bands[loc.lane][loc.row] == src * kCapacity + i);

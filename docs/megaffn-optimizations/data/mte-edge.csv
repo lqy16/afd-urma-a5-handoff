@@ -1,0 +1,5 @@
+case,suite,layout,patterns,device_generations,signature,paired
+extremes-off-2-aiv,"stress:last383,masked,partial,prime,return,single0",off,12,48,fccf09027b8356198d6292acfd19d8dd9b252b8951b54141668df1f094eb615b,False
+extremes-on-2-aiv,"stress:last383,masked,partial,prime,return,single0",on,12,48,fccf09027b8356198d6292acfd19d8dd9b252b8951b54141668df1f094eb615b,True
+ready5120-boundary-off-4,"duplicates:after,at,before,holes,maxrepeat,odd,return,skew",off,16,96,e07de062f203cfeb40cf3fae2212809de754d7fa8750906a61c758cec1afff09,False
+ready5120-boundary-on-4,"duplicates:after,at,before,holes,maxrepeat,odd,return,skew",on,16,96,e07de062f203cfeb40cf3fae2212809de754d7fa8750906a61c758cec1afff09,True

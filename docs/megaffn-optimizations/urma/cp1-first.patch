@@ -1,0 +1,14 @@
+--- a/csrc/npu/deep_gemm/afd_deep_gemm/include/deep_gemm/comm/async_mega_ffn.hpp
++++ b/csrc/npu/deep_gemm/afd_deep_gemm/include/deep_gemm/comm/async_mega_ffn.hpp
+@@ -63,9 +63,10 @@
+     constexpr uint32_t width = kSources<CP>;
+     constexpr bool dynamic = CP == 1 && kMergeCapacity > 1;
+     static_assert(kF<CP>.config.get_num_max_m_blocks() >= kLocal + width * kRoutes / layout::BLOCK_M);
+     const auto begin = cycle();
+-    uint32_t lane = asc_load_dev(&ctl->next);
++    // Diagnostic CP1 experiment: stagger the first choice only.
++    uint32_t lane = (CP == 1 && step == 1) ? owner * kSlots : asc_load_dev(&ctl->next);
+     uint64_t tag = 0;
+     uint64_t members[width]{};
+     // One second at 1 GHz on 950DT. Leave the longer watchdog in place
+     // for stalled cores and for the compute and return paths.

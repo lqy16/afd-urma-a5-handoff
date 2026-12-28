@@ -10,6 +10,7 @@
 | 跑单算子、EP4/EP8 扫描、带宽、逐核 trace | [单算子与通信](docs/operators.md) |
 | 跑真实权重冒烟、精度、显存校准、稳态吞吐与 profiling | [端到端测试](docs/e2e.md) |
 | 查原始口径、结果与后续实验建议 | [结果和下一步](docs/results.md) |
+| 查看后续 MegaFFN 优化原理、独立补丁及分组实测 | [A5 MegaFFN 优化对照](docs/megaffn-optimizations/README.md) |
 
 ## 版本
 
@@ -20,7 +21,7 @@
 
 两个提交都包含框架代码和算子源码。[sources.lock.json](sources.lock.json) 锁定完整提交、Git 树和导出内容的 SHA256。32K 基线的运行副本会将 `MAX_MODEL_LEN` 从 16384 改为 32896，复现当时的单行修改。四算子分支已有动态上下文长度支持。
 
-**重要边界**　四算子历史结果使用 CCU 拓扑层 0。层 1 的收益已在独立通信实验中验证，尚未计入四算子和端到端结果。单算子对照全部关闭动态归并。只有 DP4CP1 的框架实验比较归并上限 1、8。
+**原始实验范围**　`reference/` 中的四算子历史结果使用 CCU 拓扑层 0。原始单算子对照全部关闭动态归并，只有 DP4CP1 的框架实验比较归并上限 1、8。[后续独立对照](docs/megaffn-optimizations/experiments.md#ccu) 补测了层 1 的四算子单层双槽耗时，未更新原始端到端数据。所有新增补丁仅供查阅，现有脚本不会自动应用。
 
 ## 第一步 · 无卡复算
 
