@@ -1,0 +1,62 @@
+--- a/csrc/npu/deep_gemm/afd_deep_gemm/include/deep_gemm/async_mega_ffn.hpp
++++ b/csrc/npu/deep_gemm/afd_deep_gemm/include/deep_gemm/async_mega_ffn.hpp
+@@ -487,8 +487,16 @@
+         __asc_aicore::printf("URMA Combine SQ too small rank=%u depth=%u\n", rank_idx, queue->sq_depth);
+         trap();
+     }
+     jetty.begin_stage(queue->head);
++    // Disjoint UB for MTE return rows. Preserve all Jetty storage and credits.
++    constexpr auto push_addr = aligned(wqe_addr + wqes_per_stage * urma::kNumWQEBBBytes, kNumUBAlignmentBytes);
++    constexpr ub_ptr<bfloat16_t> ub_push_token(1, kConfig.hidden, push_addr);
++    constexpr uint32_t num_push_stages = 8;
++    static_assert(ub_push_token.offset(num_push_stages) <= UBSizeBytes);
++    static_assert(num_push_stages >= 3 && num_push_stages <= kNumPushStages);
++    constexpr uint32_t mesh_period = 8u;
++    static_assert(kNumAICores % mesh_period == 0 && kNumCompletionMBlocks % mesh_period == 0);
+ #else
+     constexpr ub_ptr<bfloat16_t> ub_push_token(1, kConfig.hidden, ub_progress_delta.offset(1));
+     constexpr uint32_t num_push_stages = (UBSizeBytes - ub_push_token.addr) / ub_push_token.size_per_stage();
+     static_assert(num_push_stages >= 3 && num_push_stages <= kNumPushStages);
+@@ -832,14 +840,36 @@
+             const uint32_t combine_m_idx = combine_metadata & 0x00ffffffu;
+             const auto src = src_block + m_idx_in_block * kConfig.hidden;
+ 
+ #if AFD_DG_URMA_COMBINE
+-            // URMA needs a registered peer-relative offset, not a UBMEM VA.
+-            const uint32_t lane = member_lane<Group>(selection, combine_metadata >> 24);
+-            constexpr uint32_t row_bytes = kHidden * sizeof(bfloat16_t);
+-            const uint64_t dst_offset = slot_offset(lane % kSlots) + kA.combine_input.offset +
+-                                        static_cast<uint64_t>(combine_m_idx) * row_bytes;
+-            queue->head = jetty.write_at(queue->head, lane / kSlots, dst_offset, src, row_bytes);
++            // One group of cores per block uses mapped MTE stores. Rotate the
++            // group so that every core uses both transports over a checkpoint.
++            if (Group == 1 && member_count<Group>(selection) == 1 &&
++                (pool_block_idx + core_idx + pool_block_idx / kNumCompletionMBlocks + rank_idx) % mesh_period == 0) {
++                const uint32_t stage_idx = push.stage_idx;
++                if (++ push.stage_idx == num_push_stages)
++                    push.stage_idx = 0;
++                // Load a BF16 output row
++                asc_lock(PIPE_MTE2, stage_idx);
++                copy_gm_to_ub(ub_push_token[stage_idx], src,
++                              kConfig.hidden * sizeof(bfloat16_t), asc_load_l2_cache_mode::NOTALLOC_DROP);
++                asc_unlock(PIPE_MTE2, stage_idx);
++
++                const auto dst = kA.combine_input.get_ptr(width == 1 ? sources[0] : sources[combine_metadata >> 24], static_cast<uint64_t>(combine_m_idx) * kHidden);
++
++                // Push the BF16 row to its source rank through the mapped UBMEM address
++                asc_lock(PIPE_MTE3, stage_idx);
++                copy_ub_to_gm(dst, ub_push_token[stage_idx].ptr(), 1, kConfig.hidden,
++                              kConfig.hidden * sizeof(bfloat16_t), asc_store_l2_cache_mode::NOTALLOC_CLEAN);
++                asc_unlock(PIPE_MTE3, stage_idx);
++            } else {
++                // URMA needs a registered peer-relative offset, not a UBMEM VA.
++                const uint32_t lane = member_lane<Group>(selection, combine_metadata >> 24);
++                constexpr uint32_t row_bytes = kHidden * sizeof(bfloat16_t);
++                const uint64_t dst_offset = slot_offset(lane % kSlots) + kA.combine_input.offset +
++                                            static_cast<uint64_t>(combine_m_idx) * row_bytes;
++                queue->head = jetty.write_at(queue->head, lane / kSlots, dst_offset, src, row_bytes);
++            }
+ #else
+             const uint32_t stage_idx = push.stage_idx;
+             if (++ push.stage_idx == num_push_stages)
+                 push.stage_idx = 0;

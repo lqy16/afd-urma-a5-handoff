@@ -1,0 +1,49 @@
+--- a/afd_va035_offline.sh
++++ b/afd_va035_offline.sh
+@@ -22,6 +22,7 @@
+         -e AFD_DG_FFN_PROFILE="${AFD_DG_FFN_PROFILE:-0}" \
+         -e AFD_DG_SOURCE_ORDER="${AFD_DG_SOURCE_ORDER:-contiguous}" \
+         -e AFD_DG_COMBINE_TRANSPORT="${AFD_DG_COMBINE_TRANSPORT:-mte}" \
++        -e AFD_DG_DUAL_MTE="${AFD_DG_DUAL_MTE:-0}" \
+         -e DP_BATCH_SIZES="${DP_BATCH_SIZES:-}" \
+         -e AFD_STEPS="${AFD_STEPS:-120}" -e AFD_INITIAL_GIB="${AFD_INITIAL_GIB:-4}" \
+         -e AFD_MARGIN_GIB="${AFD_MARGIN_GIB:-4}" -e MAX_JOBS="${MAX_JOBS:-8}" \
+--- a/recipe/npu/va035/launch.py
++++ b/recipe/npu/va035/launch.py
+@@ -173,6 +173,11 @@
+             transport in spec.COMBINE_TRANSPORTS,
+             f"AFD_DG_COMBINE_TRANSPORT must be one of {spec.COMBINE_TRANSPORTS}",
+         )
++        dual_mte = dg._C._dual_mte_mode()
++        check(
++            dual_mte == 0 or (dual_mte == 1 and transport == "mte"),
++            "AFD_DG_DUAL_MTE must be 0 or 1 and requires CP1 MTE when enabled",
++        )
+         order = os.environ["AFD_DG_SOURCE_ORDER"]
+         check(
+             order in spec.SOURCE_ORDERS,
+@@ -198,6 +203,8 @@
+             order,
+             "combine_transport",
+             transport,
++            "dual_mte",
++            dual_mte,
+             "ffn_profile",
+             profiling,
+         )
+@@ -280,6 +287,7 @@
+             rows_per_slot=spec.CAPACITY,
+             merge_capacity=dg._C._async_merge_capacity,
+             bytes_per_rank=spec.NBYTES,
++            dual_mte=dual_mte,
+             combine_transport=transport,
+             ffn_profile=profiling,
+         )
+@@ -486,6 +494,7 @@
+         ffn = [read(RUN / f"F{i}.json") for i in range(A_RANKS)]
+         check_dg_drain(reports, ffn)
+         results["dg_build"] = attrs["dg_build"]
++        results["dual_mte"] = attrs["dg_build"]["dual_mte"]
+         results["combine_transport"] = attrs["dg_build"]["combine_transport"]
+         check(
+             all(f["combine_transport"] == results["combine_transport"] for f in ffn),

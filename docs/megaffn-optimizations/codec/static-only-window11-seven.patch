@@ -1,0 +1,1417 @@
+--- a/csrc/npu/deep_gemm/afd_deep_gemm/include/deep_gemm/async_attn_recv.hpp
++++ b/csrc/npu/deep_gemm/afd_deep_gemm/include/deep_gemm/async_attn_recv.hpp
+@@ -10,6 +10,273 @@
+ #include <c_api/cache_ctrl/cache_ctrl.h>
+ #include <simt_api/device_functions.h>
+ #include <simt_api/common_functions.h>
++#pragma once
++#include <deep_gemm/ascend.hpp>
++#include <c_api/asc_simd.h>
++
++// Adaptive peak-128. Decoder reads the transmitted base independently.
++namespace deep_gemm::mega_moe::wire {
++
++// Fixed wire body: 2 * 3680 bytes = 3680 uint16 words, excluding the existing
++// 128-byte header. Keep the original 5120 BF16 words for flag[0] != 0.
++// The two 2560-element groups are independent. Every UB access has a fixed
++// offset; a 256th exception only invalidates the row, never extends a store.
++__simd_vf__ inline void encode(__ubuf__ uint16_t* src, __ubuf__ uint16_t* dst,
++                               __ubuf__ uint16_t* flag) {
++    constexpr uint32_t L = sizeof(vector_uint8_t);
++    static_assert(L == 256);
++    auto input = reinterpret_cast<__ubuf__ uint8_t*>(src);
++    auto output = reinterpret_cast<__ubuf__ uint8_t*>(dst);
++    const auto all = asc_create_mask_b8(PAT_ALL);
++    vector_uint8_t lanes, zero, one, last, bias, floor, any;
++    vector_bool force_last;
++    asc_unsqueeze(lanes, all);
++    asc_duplicate_scalar(zero, uint8_t{0});
++    asc_duplicate_scalar(one, uint8_t{1});
++    asc_duplicate_scalar(last, uint8_t{255});
++
++    asc_duplicate_scalar(floor, uint8_t{104});
++    asc_duplicate_scalar(any, uint8_t{0});
++    asc_eq_scalar(force_last, lanes, uint8_t{255}, all);
++
++    for (uint32_t half_idx = 0; half_idx < 2; ++half_idx) {
++        auto in = input + half_idx * 5120;
++        auto out = output + half_idx * 3680;
++        // Upper edge = max of the first 128 raw exponents in this half,
++        // clamped to [110,135]. Shift out the sign and reduce before the
++        // right shift: 2*abs(BF16) has (exponent << 8) as its high byte.
++        {
++            const auto m16 = asc_create_mask_b16(PAT_ALL);
++            vector_uint16_t sample, maximum;
++            asc_loadalign(sample, src + half_idx * 2560);
++            asc_shiftleft_scalar(sample, sample, 1, m16);
++            asc_reduce_max(maximum, sample, m16);
++            asc_shiftright_scalar(maximum, maximum, 8, m16);
++            asc_duplicate(bias, reinterpret_cast<vector_uint8_t&>(maximum), all);
++            asc_max_scalar(bias, bias, uint8_t{110}, all);
++            asc_min_scalar(bias, bias, uint8_t{135}, all);
++            vector_uint8_t six;
++            asc_duplicate_scalar(six, uint8_t{6});
++            asc_sub(bias, bias, six, all);
++        }
++        vector_uint8_t stream, start;
++        asc_duplicate_scalar(stream, uint8_t{0});
++        asc_duplicate_scalar(start, uint8_t{0});
++        #pragma unroll 1
++        for (uint32_t i = 0; i < 10; ++i) {
++            vector_uint8_t a, b, lo, hi, diff, e, bit, d, symbol;
++            asc_loadalign(a, in + (2*i) * L);
++            asc_loadalign(b, in + (2*i+1) * L);
++            asc_deintlv(lo, hi, a, b);
++            // The exponent determines lo[7] and hi[6:0]. One byte lo XOR hi
++            // recovers all eight remaining bits, with no floating conversion.
++            asc_xor(diff, lo, hi, all);
++            asc_storealign(out + i * L, diff, all);
++            asc_shiftright_scalar(bit, lo, 7, all);
++            asc_shiftleft_scalar(e, hi, 1, all);
++            asc_or(e, e, bit, all);
++
++            // bias..bias+6 use codes 0..6. All other exponents use code 7 plus
++            // a 5-bit record for 104..135. Any other exponent forces raw.
++            vector_bool escaped, selected, full;
++            asc_sub(d, e, bias, all);
++            asc_ge_scalar(escaped, d, uint8_t{7}, all);
++            asc_sub(symbol, e, floor, all);
++            asc_or(any, any, symbol, all);
++            vector_uint8_t compact, index, shifted;
++            asc_squeeze(compact, symbol, escaped);
++            // Rotate the zero-padded compact vector. On an accepted row its
++            // nonzero prefix never wraps around or overlaps a previous prefix.
++            asc_sub(index, lanes, start, all);
++            asc_gather(shifted, compact, index);
++            asc_or(stream, stream, shifted, all);
++
++            // Asc_unsqueeze produces exclusive ranks. Forcing the last lane
++            // does not affect a single rank, and makes rank[255] explicit.
++            vector_uint8_t prefix, ordinal, increment, through;
++            asc_or(selected, escaped, force_last, all);
++            asc_unsqueeze(prefix, selected);
++            asc_add(ordinal, prefix, start, all);
++            asc_eq_scalar(full, ordinal, uint8_t{255}, escaped);
++            asc_select(any, last, any, full);
++            asc_select(increment, one, zero, escaped);
++            asc_add(through, ordinal, increment, all);
++            asc_gather(start, through, last);
++        }
++
++        // The stream has been folded. Reload exponent bits from UB so that the
++        // compiler need not keep ten vectors across exception-prefix operations.
++        vector_uint8_t c[10];
++        #pragma unroll
++        for (uint32_t line = 0; line < 10; ++line) {
++            vector_uint8_t a, b, lo, hi, bit, e, delta;
++            asc_loadalign(a, in + 2*line*L);
++            asc_loadalign(b, in + (2*line+1)*L);
++            asc_deintlv(lo, hi, a, b);
++            asc_shiftright_scalar(bit, lo, 7, all);
++            asc_shiftleft_scalar(e, hi, 1, all);
++            asc_or(e, e, bit, all);
++            asc_sub(delta, e, bias, all);
++            asc_min_scalar(c[line], delta, uint8_t{7}, all);
++        }
++        // Eight 3-bit fields into three bytes. Shifts are literal on purpose.
++        vector_uint8_t v0, v1, v2, v3, tmp;
++        asc_shiftleft_scalar(v0, c[1], 3, all);
++        asc_or(v0, v0, c[0], all);
++        asc_shiftleft_scalar(tmp, c[2], 6, all);
++        asc_or(v0, v0, tmp, all);
++        asc_storealign(out + 10*L, v0, all);
++        asc_shiftright_scalar(v1, c[2], 2, all);
++        asc_shiftleft_scalar(tmp, c[3], 1, all);
++        asc_or(v1, v1, tmp, all);
++        asc_shiftleft_scalar(tmp, c[4], 4, all);
++        asc_or(v1, v1, tmp, all);
++        asc_shiftleft_scalar(tmp, c[5], 7, all);
++        asc_or(v1, v1, tmp, all);
++        asc_storealign(out + 11*L, v1, all);
++        asc_shiftright_scalar(v2, c[5], 1, all);
++        asc_shiftleft_scalar(tmp, c[6], 2, all);
++        asc_or(v2, v2, tmp, all);
++        asc_shiftleft_scalar(tmp, c[7], 5, all);
++        asc_or(v2, v2, tmp, all);
++        asc_storealign(out + 12*L, v2, all);
++        // Accepted halves use exception ordinals 0..254 at most. Reuse the
++        // low 5 bits of byte 255 for this half's window base minus 104.
++        asc_sub(tmp, bias, floor, all);
++        asc_select(stream, tmp, stream, force_last);
++        asc_shiftleft_scalar(v3, c[8], 5, all);
++        asc_or(v3, v3, stream, all);
++        asc_storealign(out + 13*L, v3, all);
++
++        // Three 256-bit mask stores, exactly 96 B. Last byte = out[3679].
++        auto masks = reinterpret_cast<__ubuf__ uint32_t*>(out + 14*L);
++        vector_bool plane;
++        asc_and(tmp, c[9], one, all);
++        asc_ne_scalar(plane, tmp, uint8_t{0}, all);
++        asc_storealign(masks, plane);
++        asc_shiftright_scalar(tmp, c[9], 1, all);
++        asc_and(tmp, tmp, one, all);
++        asc_ne_scalar(plane, tmp, uint8_t{0}, all);
++        asc_storealign(masks + 8, plane);
++        asc_ge_scalar(plane, c[9], uint8_t{4}, all);
++        asc_storealign(masks + 16, plane);
++    }
++
++    // Range errors set one of the top three bits. A group overflow sets 0xff.
++    vector_uint8_t invalid;
++    vector_uint16_t reduced;
++    asc_shiftright_scalar(invalid, any, 5, all);
++    asc_reduce_max(reduced, reinterpret_cast<vector_uint16_t&>(invalid), asc_create_mask_b16(PAT_ALL));
++    asc_storealign_1st(flag, reduced);
++}
++
++// Only decode accepted bodies. src excludes its 128-byte header. All gathers
++// address vector registers by byte, never the UB or remote address space.
++__simd_vf__ inline void decode_rows(__ubuf__ uint16_t* src, __ubuf__ uint16_t* dst, uint32_t rows) {
++    constexpr uint32_t L = sizeof(vector_uint8_t);
++    auto input = reinterpret_cast<__ubuf__ uint8_t*>(src);
++    auto output = reinterpret_cast<__ubuf__ uint8_t*>(dst);
++    const auto all = asc_create_mask_b8(PAT_ALL);
++    vector_uint8_t zero, one, two, four, seven, last, low7, low5, lanes;
++    vector_bool force_last;
++    asc_duplicate_scalar(zero, uint8_t{0});
++    asc_duplicate_scalar(one, uint8_t{1});
++    asc_duplicate_scalar(two, uint8_t{2});
++    asc_duplicate_scalar(four, uint8_t{4});
++    asc_duplicate_scalar(seven, uint8_t{7});
++    asc_duplicate_scalar(last, uint8_t{255});
++    asc_duplicate_scalar(low7, uint8_t{127});
++    asc_duplicate_scalar(low5, uint8_t{31});
++    asc_unsqueeze(lanes, all);
++    asc_eq_scalar(force_last, lanes, uint8_t{255}, all);
++    #pragma unroll 1
++    for (uint32_t part = 0; part < 2 * rows; ++part) {
++        auto in = input + (part / 2) * (2 * (32 + 5120)) + (part % 2) * 3680;
++        auto out = output + part * 5120;
++        vector_uint8_t v0, v1, v2, v3, tmp, c[10], stream, start;
++        asc_loadalign(v0, in + 10*L);
++        asc_loadalign(v1, in + 11*L);
++        asc_loadalign(v2, in + 12*L);
++        asc_loadalign(v3, in + 13*L);
++        asc_and(c[0], v0, seven, all);
++        asc_shiftright_scalar(c[1], v0, 3, all);
++        asc_and(c[1], c[1], seven, all);
++        asc_shiftright_scalar(c[2], v0, 6, all);
++        asc_shiftleft_scalar(tmp, v1, 2, all);
++        asc_or(c[2], c[2], tmp, all);
++        asc_and(c[2], c[2], seven, all);
++        asc_shiftright_scalar(c[3], v1, 1, all);
++        asc_and(c[3], c[3], seven, all);
++        asc_shiftright_scalar(c[4], v1, 4, all);
++        asc_and(c[4], c[4], seven, all);
++        asc_shiftright_scalar(c[5], v1, 7, all);
++        asc_shiftleft_scalar(tmp, v2, 1, all);
++        asc_or(c[5], c[5], tmp, all);
++        asc_and(c[5], c[5], seven, all);
++        asc_shiftright_scalar(c[6], v2, 2, all);
++        asc_and(c[6], c[6], seven, all);
++        asc_shiftright_scalar(c[7], v2, 5, all);
++        asc_shiftright_scalar(c[8], v3, 5, all);
++        asc_and(stream, v3, low5, all);
++        vector_uint8_t bias;
++        asc_gather(bias, stream, last);
++        asc_add_scalar(bias, bias, uint8_t{104}, all);
++        auto masks = reinterpret_cast<__ubuf__ uint32_t*>(in + 14*L);
++        vector_bool plane;
++        asc_loadalign(plane, masks);
++        asc_select(c[9], one, zero, plane);
++        asc_loadalign(plane, masks + 8);
++        asc_select(tmp, two, zero, plane);
++        asc_or(c[9], c[9], tmp, all);
++        asc_loadalign(plane, masks + 16);
++        asc_select(tmp, four, zero, plane);
++        asc_or(c[9], c[9], tmp, all);
++
++        asc_duplicate_scalar(start, uint8_t{0});
++        #pragma unroll
++        for (uint32_t i = 0; i < 10; ++i) {
++            vector_uint8_t diff, prefix, ordinal, through, increment, alt, e;
++            vector_bool escaped, selected;
++            asc_loadalign(diff, in + i*L);
++            asc_eq_scalar(escaped, c[i], uint8_t{7}, all);
++            asc_or(selected, escaped, force_last, all);
++            asc_unsqueeze(prefix, selected);
++            asc_add(ordinal, prefix, start, all);
++            asc_gather(alt, stream, ordinal);
++            asc_select(increment, one, zero, escaped);
++            asc_add(through, ordinal, increment, all);
++            asc_gather(start, through, last);
++            asc_add_scalar(alt, alt, uint8_t{104}, all);
++            asc_add(e, c[i], bias, all);
++            asc_select(e, alt, e, escaped);
++
++            vector_uint8_t lo, hi, parity, a, b;
++            asc_shiftright_scalar(lo, e, 1, all);
++            asc_xor(lo, lo, diff, all);
++            asc_and(lo, lo, low7, all);
++            asc_shiftleft_scalar(parity, e, 7, all);
++            asc_or(lo, lo, parity, all);
++            asc_xor(hi, lo, diff, all);
++            asc_intlv(a, b, lo, hi);
++            asc_storealign(out + (2*i)*L, a, all);
++            asc_storealign(out + (2*i+1)*L, b, all);
++        }
++    }
++}
++
++} // namespace deep_gemm::mega_moe::wire
++
++namespace deep_gemm::mega_moe::wire {
++__simd_vf__ inline void verbatim(__ubuf__ uint16_t* src, __ubuf__ uint16_t* dst) {
++    const auto all = asc_create_mask_b16(PAT_ALL);
++    for (uint32_t i = 0; i < 5120; i += 128) {
++        vector_uint16_t v;
++        asc_loadalign(v, src + i);
++        asc_storealign(dst + i, v, all);
++    }
++}
++}
++
+ 
+ namespace deep_gemm::mega_moe::async_attn_recv {
+ using namespace split;
+@@ -95,33 +362,152 @@
+ // CANN 9.2 forwards mode 12 but does not name write-through-share in its C API enum
+ constexpr auto kWriteThroughShare = static_cast<asc_store_l2_cache_mode>(12);
+ 
++__simd_vf__ inline void reduce_seven(__ubuf__ bfloat16_t* inputs, __ubuf__ bfloat16_t* shared,
++                                     __ubuf__ bfloat16_t* output) {
++    constexpr uint32_t kNumChannelsPerVector = sizeof(vector_bfloat16_t) / sizeof(bfloat16_t);
++    const auto mask_b32 = asc_create_mask_b32(PAT_ALL);
++    vector_bfloat16_t zero_bf16;
++    asc_duplicate_scalar(zero_bf16, 0);
++    auto output_ptr = output;
++
++    for (uint32_t channel_idx = 0; channel_idx < kHidden; channel_idx += kNumChannelsPerVector) {
++        vector_float sum0, sum1;
++        asc_duplicate_scalar(sum0, 0.0f);
++        asc_duplicate_scalar(sum1, 0.0f);
++        auto input_ptr = inputs + channel_idx;
++        #pragma unroll
++        for (uint32_t input_idx = 0; input_idx < (kTopK + 1); ++ input_idx) {
++            vector_bfloat16_t value;
++            vector_float value0, value1;
++            if (input_idx == kTopK)
++                asc_loadalign(value, shared + channel_idx);
++            else
++                asc_loadalign_postupdate(value, input_ptr, kHidden);
++
++            // Widen BF16 exactly with zero low bits
++            asc_intlv(reinterpret_cast<vector_bfloat16_t&>(value0), reinterpret_cast<vector_bfloat16_t&>(value1), zero_bf16, value);
++            asc_add(sum0, sum0, value0, mask_b32);
++            asc_add(sum1, sum1, value1, mask_b32);
++        }
++
++        vector_bfloat16_t output0, output1;
++        asc_float2bfloat16_rn(output0, sum0, mask_b32, ASC_POSITION_EVEN);
++        asc_storealign_pack(reinterpret_cast<__ubuf__ float*>(output_ptr), reinterpret_cast<vector_float&>(output0), mask_b32);
++        output_ptr += kNumChannelsPerVector / 2;
++        asc_float2bfloat16_rn(output1, sum1, mask_b32, ASC_POSITION_EVEN);
++        asc_storealign_pack(reinterpret_cast<__ubuf__ float*>(output_ptr), reinterpret_cast<vector_float&>(output1), mask_b32);
++        output_ptr += kNumChannelsPerVector / 2;
++    }
++}
++
+ // Shared Linear2 writes the last slot. Accumulate valid TopK slots in
+ // their original order, then the unweighted shared contribution, in FP32.
+ __aicore__ inline void combine_reduce(GM buffer, __gm__ bfloat16_t* output,
+                                      uint32_t num_tokens, uint32_t rank, uint32_t aiv_idx) {
+-    constexpr ub_ptr<bfloat16_t> ub_inputs(kTopK + 1, kHidden);
+-    static_assert(ub_inputs.offset(kNumReduceStages) <= UBSizeBytes);
++    // The 64B header lives inside unused slot capacity. The shared term
++    // always starts at the old offset. Do not use the format beyond this limit.
++    constexpr uint32_t kHeader = 32, kBody = 3680;
++    constexpr uint32_t kFrame = kHeader + kHidden;
++    constexpr uint32_t kBound = kCapacity / 2;
++    static_assert(kCapacity == 65536 && kHidden == 5120 && kMergeCapacity == 1);
++    static_assert(static_cast<uint64_t>((kTopK - 1) * kCapacity + kBound) * kFrame
++                  <= static_cast<uint64_t>(kTopK) * kCapacity * kHidden);
++    const bool framed = num_tokens >= 4096 && num_tokens <= kBound;
++    constexpr ub_ptr<bfloat16_t> ub_inputs(kTopK + 1, kFrame);
++    constexpr ub_ptr<bfloat16_t> ub_decoded(kTopK + 1, kHidden, ub_inputs.offset(kNumReduceStages));
++    static_assert(ub_decoded.offset(1) <= UBSizeBytes);
++    constexpr PipeEvent<PIPE_MTE2, PIPE_S> kFlags{4};
+     const auto combine_input = kA.combine_input.get_ptr(buffer);
+     const auto expected = min(ceil_div(num_tokens, BLOCK_M) * kA.config.get_num_linear2_n_blocks(), kNumAICores);
+     comm::wait_for_block<kA>(buffer, rank, layout::kLinear2Ready, 0, expected);
+     asc_sync_data_barrier(DSB_DDR);
+     notify<PIPE_MTE3, PIPE_MTE2, kNumReduceStages>(kReduceEmpty);
+-    uint32_t stage_idx = 0;
+-    for (uint32_t token_idx = aiv_idx; token_idx < num_tokens; token_idx += kNumAIVs) {
++    static_assert(kNumReduceStages == 2 && kTopK == 6);
++    // Only the current token's row indices are needed by the fallback loop.
++    // Overwrite them only once all current tails have been submitted.
++    uint32_t indices[kTopK + 1];
++    const auto prefetch = [&](uint32_t token_idx, uint32_t stage_idx) __aicore__ -> uint32_t {
+         wait<PIPE_MTE3, PIPE_MTE2>(kReduceEmpty, stage_idx);
+         auto tile = ub_inputs[stage_idx].ptr();
+         uint32_t num_inputs = 0;
+         for (uint32_t slot = 0; slot <= kTopK; ++slot) {
+-            if (slot < kTopK && asc_load_dev(kA.token_dst_metadata.get_ptr(buffer, token_idx * kTopK + slot)) == ~0u)
++            const bool routed = slot < kTopK && framed;
++            const uint32_t row = slot < kTopK ?
++                asc_load_dev(kA.token_dst_metadata.get_ptr(buffer, token_idx * kTopK + slot)) : 0u;
++            if (row == ~0u)
+                 continue;
+-            const auto src = combine_input + kA.config.get_combine_m_idx(slot, token_idx) * kHidden;
+-            copy_gm_to_ub(tile + num_inputs * kHidden, src, 1, kHidden, kHidden * sizeof(bfloat16_t),
++            const uint64_t offset = routed ? row : kA.config.get_combine_m_idx(slot, token_idx);
++            indices[num_inputs] = row;
++            const auto src = combine_input + offset * (routed ? kHeader + kBody : kHidden);
++            const uint32_t count = routed ? kHeader + kBody : kHidden;
++            // Local load includes the worst-case frame. Decoding reads only the
++            // received bytes. No extra round trip to learn the remote row size.
++            copy_gm_to_ub(tile + num_inputs * kFrame + (routed ? 0 : kHeader),
++                          src, 1, count, count * sizeof(bfloat16_t),
+                           asc_load_l2_cache_mode::NOTALLOC_KEEP);
+             ++num_inputs;
+         }
++        notify<PIPE_MTE2, PIPE_S>(kFlags);
++        return num_inputs;
++    };
++    uint32_t stage_idx = 0;
++    uint32_t prefetched = 0;
++    if (aiv_idx < num_tokens)
++        prefetched = prefetch(aiv_idx, stage_idx);
++    for (uint32_t token_idx = aiv_idx; token_idx < num_tokens; token_idx += kNumAIVs) {
++        const uint32_t num_inputs = prefetched;
++        auto tile = ub_inputs[stage_idx].ptr();
++        wait<PIPE_MTE2, PIPE_S>(kFlags);
++        asc_sync_data_barrier(DSB_UB);
++        uint32_t packed_mask = 0;
++        if (framed) {
++            for (uint32_t r = 0; r + 1 < num_inputs; ++r) {
++                auto input = reinterpret_cast<__ubuf__ volatile uint16_t*>(tile + r * kFrame);
++                if (*input == 0) {
++                    packed_mask |= 1u << r;
++                    continue;
++                }
++                constexpr uint32_t kRest = kHidden - kBody;
++                const uint64_t tail = static_cast<uint64_t>(kRoutes / 2) * (kHeader + kBody) +
++                                      static_cast<uint64_t>(indices[r]) * (kRest + 32);
++                copy_gm_to_ub(tile + r * kFrame + kHeader + kBody, combine_input + tail, 1, kRest,
++                              kRest * sizeof(bfloat16_t), asc_load_l2_cache_mode::NOTALLOC_KEEP);
++            }
++        }
+         notify<PIPE_MTE2, PIPE_V>(kReduceFull, stage_idx);
++        // Current token's data (including any tails) precede kReduceFull.
++        // The next prefetch follows that signal on MTE2 and uses the OTHER
++        // stage only after its MTE3 completion. kFlags was consumed above.
++        const uint32_t next_token = token_idx + kNumAIVs;
++        if (next_token < num_tokens)
++            prefetched = prefetch(next_token, stage_idx ^ 1u);
+         wait<PIPE_MTE2, PIPE_V>(kReduceFull, stage_idx);
+-        vf_combine_reduce<false>(tile, tile, num_inputs, kHidden, nullptr, true);
++        auto work = ub_decoded.ptr();
++        const uint32_t routes = num_inputs - 1;
++        if (routes && packed_mask == (1u << routes) - 1u) {
++            // Consecutive valid rows, including masked TopK gaps compacted
++            // above. Enter one VF and share constants across 2*routes halves.
++            wire::decode_rows(reinterpret_cast<__ubuf__ uint16_t*>(tile + kHeader),
++                              reinterpret_cast<__ubuf__ uint16_t*>(work), routes);
++            if (routes != kTopK)
++                wire::verbatim(reinterpret_cast<__ubuf__ uint16_t*>(tile + routes * kFrame + kHeader),
++                           reinterpret_cast<__ubuf__ uint16_t*>(work + routes * kHidden));
++        } else {
++            for (uint32_t r = 0; r < (routes == kTopK ? routes : num_inputs); ++r) {
++                auto input = reinterpret_cast<__ubuf__ uint16_t*>(tile + r * kFrame + kHeader);
++                auto output_row = reinterpret_cast<__ubuf__ uint16_t*>(work + r * kHidden);
++                if (packed_mask & (1u << r))
++                    wire::decode_rows(input, output_row, 1u);
++                else
++                    wire::verbatim(input, output_row);
++            }
++        }
++        asc_sync_pipe(PIPE_V);
++        if (routes == kTopK)
++            reduce_seven(work, tile + kTopK * kFrame + kHeader, tile);
++        else
++            vf_combine_reduce<false>(work, tile, num_inputs, kHidden, nullptr, true);
++        asc_sync_pipe(PIPE_V);
+         notify<PIPE_V, PIPE_MTE3>(kReduceOutputFull, stage_idx);
+         wait<PIPE_V, PIPE_MTE3>(kReduceOutputFull, stage_idx);
+         copy_ub_to_gm(output + token_idx * kHidden, tile, 1, kHidden, kHidden * sizeof(bfloat16_t),
+--- a/csrc/npu/deep_gemm/afd_deep_gemm/include/deep_gemm/async_attn_send.hpp
++++ b/csrc/npu/deep_gemm/afd_deep_gemm/include/deep_gemm/async_attn_send.hpp
+@@ -1,6 +1,9 @@
+ #pragma once
+ 
+ #include <deep_gemm/comm/async_attn_send.hpp>
++#ifdef AFD_DG_DUAL_MTE
++#include <deep_gemm/comm/async_attn_send_bucket.hpp>
++#endif
+ 
+ namespace deep_gemm::mega_moe::async_attn_send {
+ using namespace split;
+@@ -19,9 +22,17 @@
+         return;
+     }
+     const uint32_t lane = sym.rank_idx * kSlots + slot;
+-    const auto target = peer(sym, kAttention + core / (kNumAIVs / kOwners));
+-    asc_vf_call<comm::build_metadata>(dim3(layout::kNumDispatchThreads, 1, 1),
+-        local_base(sym) + slot_offset(slot), inbox<CP>(target, lane), rows(tag), core);
++#ifdef AFD_DG_DUAL_MTE
++    static_assert(CP == 1);
++    if (rows(tag) >= bucket::kMinTokens) {
++        bucket::build_metadata(sym, slot, lane, rows(tag), core);
++    } else
++#endif
++    {
++        const auto target = peer(sym, kAttention + core / (kNumAIVs / kOwners));
++        asc_vf_call<comm::build_metadata>(dim3(layout::kNumDispatchThreads, 1, 1),
++            local_base(sym) + slot_offset(slot), inbox<CP>(target, lane), rows(tag), core);
++    }
+     // Fence every VF's remote writes, including explicit counts of zero.
+     constexpr uint32_t kPublished = 12;
+     asc_sync_inter_arrive(PIPE_V, kPublished);
+--- a/csrc/npu/deep_gemm/afd_deep_gemm/include/deep_gemm/async_mega_ffn.hpp
++++ b/csrc/npu/deep_gemm/afd_deep_gemm/include/deep_gemm/async_mega_ffn.hpp
+@@ -13,6 +13,272 @@
+ #include <c_api/cache_ctrl/cache_ctrl.h>
+ #include <simt_api/device_functions.h>
+ #include <simt_api/common_functions.h>
++#pragma once
++#include <deep_gemm/ascend.hpp>
++#include <c_api/asc_simd.h>
++
++// Adaptive peak-128. Decoder reads the transmitted base independently.
++namespace deep_gemm::mega_moe::wire {
++
++// Fixed wire body: 2 * 3680 bytes = 3680 uint16 words, excluding the existing
++// 128-byte header. Keep the original 5120 BF16 words for flag[0] != 0.
++// The two 2560-element groups are independent. Every UB access has a fixed
++// offset; a 256th exception only invalidates the row, never extends a store.
++__simd_vf__ inline void encode(__ubuf__ uint16_t* src, __ubuf__ uint16_t* dst,
++                               __ubuf__ uint16_t* flag) {
++    constexpr uint32_t L = sizeof(vector_uint8_t);
++    static_assert(L == 256);
++    auto input = reinterpret_cast<__ubuf__ uint8_t*>(src);
++    auto output = reinterpret_cast<__ubuf__ uint8_t*>(dst);
++    const auto all = asc_create_mask_b8(PAT_ALL);
++    vector_uint8_t lanes, zero, one, last, bias, floor, any;
++    vector_bool force_last;
++    asc_unsqueeze(lanes, all);
++    asc_duplicate_scalar(zero, uint8_t{0});
++    asc_duplicate_scalar(one, uint8_t{1});
++    asc_duplicate_scalar(last, uint8_t{255});
++
++    asc_duplicate_scalar(floor, uint8_t{104});
++    asc_duplicate_scalar(any, uint8_t{0});
++    asc_eq_scalar(force_last, lanes, uint8_t{255}, all);
++
++    for (uint32_t half_idx = 0; half_idx < 2; ++half_idx) {
++        auto in = input + half_idx * 5120;
++        auto out = output + half_idx * 3680;
++        // Upper edge = max of the first 128 raw exponents in this half,
++        // clamped to [110,135]. Shift out the sign and reduce before the
++        // right shift: 2*abs(BF16) has (exponent << 8) as its high byte.
++        {
++            const auto m16 = asc_create_mask_b16(PAT_ALL);
++            vector_uint16_t sample, maximum;
++            asc_loadalign(sample, src + half_idx * 2560);
++            asc_shiftleft_scalar(sample, sample, 1, m16);
++            asc_reduce_max(maximum, sample, m16);
++            asc_shiftright_scalar(maximum, maximum, 8, m16);
++            asc_duplicate(bias, reinterpret_cast<vector_uint8_t&>(maximum), all);
++            asc_max_scalar(bias, bias, uint8_t{110}, all);
++            asc_min_scalar(bias, bias, uint8_t{135}, all);
++            vector_uint8_t six;
++            asc_duplicate_scalar(six, uint8_t{6});
++            asc_sub(bias, bias, six, all);
++        }
++        vector_uint8_t stream, start;
++        asc_duplicate_scalar(stream, uint8_t{0});
++        asc_duplicate_scalar(start, uint8_t{0});
++        #pragma unroll 1
++        for (uint32_t i = 0; i < 10; ++i) {
++            vector_uint8_t a, b, lo, hi, diff, e, bit, d, symbol;
++            asc_loadalign(a, in + (2*i) * L);
++            asc_loadalign(b, in + (2*i+1) * L);
++            asc_deintlv(lo, hi, a, b);
++            // The exponent determines lo[7] and hi[6:0]. One byte lo XOR hi
++            // recovers all eight remaining bits, with no floating conversion.
++            asc_xor(diff, lo, hi, all);
++            asc_storealign(out + i * L, diff, all);
++            asc_shiftright_scalar(bit, lo, 7, all);
++            asc_shiftleft_scalar(e, hi, 1, all);
++            asc_or(e, e, bit, all);
++
++            // bias..bias+6 use codes 0..6. All other exponents use code 7 plus
++            // a 5-bit record for 104..135. Any other exponent forces raw.
++            vector_bool escaped, selected, full;
++            asc_sub(d, e, bias, all);
++            asc_ge_scalar(escaped, d, uint8_t{7}, all);
++            asc_sub(symbol, e, floor, all);
++            asc_or(any, any, symbol, all);
++            vector_uint8_t compact, index, shifted;
++            asc_squeeze(compact, symbol, escaped);
++            // Rotate the zero-padded compact vector. On an accepted row its
++            // nonzero prefix never wraps around or overlaps a previous prefix.
++            asc_sub(index, lanes, start, all);
++            asc_gather(shifted, compact, index);
++            asc_or(stream, stream, shifted, all);
++
++            // Asc_unsqueeze produces exclusive ranks. Forcing the last lane
++            // does not affect a single rank, and makes rank[255] explicit.
++            vector_uint8_t prefix, ordinal, increment, through;
++            asc_or(selected, escaped, force_last, all);
++            asc_unsqueeze(prefix, selected);
++            asc_add(ordinal, prefix, start, all);
++            asc_eq_scalar(full, ordinal, uint8_t{255}, escaped);
++            asc_select(any, last, any, full);
++            asc_select(increment, one, zero, escaped);
++            asc_add(through, ordinal, increment, all);
++            asc_gather(start, through, last);
++        }
++
++        // The stream has been folded. Reload exponent bits from UB so that the
++        // compiler need not keep ten vectors across exception-prefix operations.
++        vector_uint8_t c[10];
++        #pragma unroll
++        for (uint32_t line = 0; line < 10; ++line) {
++            vector_uint8_t a, b, lo, hi, bit, e, delta;
++            asc_loadalign(a, in + 2*line*L);
++            asc_loadalign(b, in + (2*line+1)*L);
++            asc_deintlv(lo, hi, a, b);
++            asc_shiftright_scalar(bit, lo, 7, all);
++            asc_shiftleft_scalar(e, hi, 1, all);
++            asc_or(e, e, bit, all);
++            asc_sub(delta, e, bias, all);
++            asc_min_scalar(c[line], delta, uint8_t{7}, all);
++        }
++        // Eight 3-bit fields into three bytes. Shifts are literal on purpose.
++        vector_uint8_t v0, v1, v2, v3, tmp;
++        asc_shiftleft_scalar(v0, c[1], 3, all);
++        asc_or(v0, v0, c[0], all);
++        asc_shiftleft_scalar(tmp, c[2], 6, all);
++        asc_or(v0, v0, tmp, all);
++        asc_storealign(out + 10*L, v0, all);
++        asc_shiftright_scalar(v1, c[2], 2, all);
++        asc_shiftleft_scalar(tmp, c[3], 1, all);
++        asc_or(v1, v1, tmp, all);
++        asc_shiftleft_scalar(tmp, c[4], 4, all);
++        asc_or(v1, v1, tmp, all);
++        asc_shiftleft_scalar(tmp, c[5], 7, all);
++        asc_or(v1, v1, tmp, all);
++        asc_storealign(out + 11*L, v1, all);
++        asc_shiftright_scalar(v2, c[5], 1, all);
++        asc_shiftleft_scalar(tmp, c[6], 2, all);
++        asc_or(v2, v2, tmp, all);
++        asc_shiftleft_scalar(tmp, c[7], 5, all);
++        asc_or(v2, v2, tmp, all);
++        asc_storealign(out + 12*L, v2, all);
++        // Accepted halves use exception ordinals 0..254 at most. Reuse the
++        // low 5 bits of byte 255 for this half's window base minus 104.
++        asc_sub(tmp, bias, floor, all);
++        asc_select(stream, tmp, stream, force_last);
++        asc_shiftleft_scalar(v3, c[8], 5, all);
++        asc_or(v3, v3, stream, all);
++        asc_storealign(out + 13*L, v3, all);
++
++        // Three 256-bit mask stores, exactly 96 B. Last byte = out[3679].
++        auto masks = reinterpret_cast<__ubuf__ uint32_t*>(out + 14*L);
++        vector_bool plane;
++        asc_and(tmp, c[9], one, all);
++        asc_ne_scalar(plane, tmp, uint8_t{0}, all);
++        asc_storealign(masks, plane);
++        asc_shiftright_scalar(tmp, c[9], 1, all);
++        asc_and(tmp, tmp, one, all);
++        asc_ne_scalar(plane, tmp, uint8_t{0}, all);
++        asc_storealign(masks + 8, plane);
++        asc_ge_scalar(plane, c[9], uint8_t{4}, all);
++        asc_storealign(masks + 16, plane);
++    }
++
++    // Range errors set one of the top three bits. A group overflow sets 0xff.
++    vector_uint8_t invalid;
++    vector_uint16_t reduced;
++    asc_shiftright_scalar(invalid, any, 5, all);
++    asc_reduce_max(reduced, reinterpret_cast<vector_uint16_t&>(invalid), asc_create_mask_b16(PAT_ALL));
++    asc_storealign_1st(flag, reduced);
++}
++
++// Only decode accepted bodies. src excludes its 128-byte header. All gathers
++// address vector registers by byte, never the UB or remote address space.
++__simd_vf__ inline void decode(__ubuf__ uint16_t* src, __ubuf__ uint16_t* dst) {
++    constexpr uint32_t L = sizeof(vector_uint8_t);
++    auto input = reinterpret_cast<__ubuf__ uint8_t*>(src);
++    auto output = reinterpret_cast<__ubuf__ uint8_t*>(dst);
++    const auto all = asc_create_mask_b8(PAT_ALL);
++    vector_uint8_t zero, one, two, four, seven, last, low7, low5, lanes;
++    vector_bool force_last;
++    asc_duplicate_scalar(zero, uint8_t{0});
++    asc_duplicate_scalar(one, uint8_t{1});
++    asc_duplicate_scalar(two, uint8_t{2});
++    asc_duplicate_scalar(four, uint8_t{4});
++    asc_duplicate_scalar(seven, uint8_t{7});
++    asc_duplicate_scalar(last, uint8_t{255});
++    asc_duplicate_scalar(low7, uint8_t{127});
++    asc_duplicate_scalar(low5, uint8_t{31});
++    asc_unsqueeze(lanes, all);
++    asc_eq_scalar(force_last, lanes, uint8_t{255}, all);
++    for (uint32_t half_idx = 0; half_idx < 2; ++half_idx) {
++        auto in = input + half_idx * 3680;
++        auto out = output + half_idx * 5120;
++        vector_uint8_t v0, v1, v2, v3, tmp, c[10], stream, start;
++        asc_loadalign(v0, in + 10*L);
++        asc_loadalign(v1, in + 11*L);
++        asc_loadalign(v2, in + 12*L);
++        asc_loadalign(v3, in + 13*L);
++        asc_and(c[0], v0, seven, all);
++        asc_shiftright_scalar(c[1], v0, 3, all);
++        asc_and(c[1], c[1], seven, all);
++        asc_shiftright_scalar(c[2], v0, 6, all);
++        asc_shiftleft_scalar(tmp, v1, 2, all);
++        asc_or(c[2], c[2], tmp, all);
++        asc_and(c[2], c[2], seven, all);
++        asc_shiftright_scalar(c[3], v1, 1, all);
++        asc_and(c[3], c[3], seven, all);
++        asc_shiftright_scalar(c[4], v1, 4, all);
++        asc_and(c[4], c[4], seven, all);
++        asc_shiftright_scalar(c[5], v1, 7, all);
++        asc_shiftleft_scalar(tmp, v2, 1, all);
++        asc_or(c[5], c[5], tmp, all);
++        asc_and(c[5], c[5], seven, all);
++        asc_shiftright_scalar(c[6], v2, 2, all);
++        asc_and(c[6], c[6], seven, all);
++        asc_shiftright_scalar(c[7], v2, 5, all);
++        asc_shiftright_scalar(c[8], v3, 5, all);
++        asc_and(stream, v3, low5, all);
++        vector_uint8_t bias;
++        asc_gather(bias, stream, last);
++        asc_add_scalar(bias, bias, uint8_t{104}, all);
++        auto masks = reinterpret_cast<__ubuf__ uint32_t*>(in + 14*L);
++        vector_bool plane;
++        asc_loadalign(plane, masks);
++        asc_select(c[9], one, zero, plane);
++        asc_loadalign(plane, masks + 8);
++        asc_select(tmp, two, zero, plane);
++        asc_or(c[9], c[9], tmp, all);
++        asc_loadalign(plane, masks + 16);
++        asc_select(tmp, four, zero, plane);
++        asc_or(c[9], c[9], tmp, all);
++
++        asc_duplicate_scalar(start, uint8_t{0});
++        #pragma unroll
++        for (uint32_t i = 0; i < 10; ++i) {
++            vector_uint8_t diff, prefix, ordinal, through, increment, alt, e;
++            vector_bool escaped, selected;
++            asc_loadalign(diff, in + i*L);
++            asc_eq_scalar(escaped, c[i], uint8_t{7}, all);
++            asc_or(selected, escaped, force_last, all);
++            asc_unsqueeze(prefix, selected);
++            asc_add(ordinal, prefix, start, all);
++            asc_gather(alt, stream, ordinal);
++            asc_select(increment, one, zero, escaped);
++            asc_add(through, ordinal, increment, all);
++            asc_gather(start, through, last);
++            asc_add_scalar(alt, alt, uint8_t{104}, all);
++            asc_add(e, c[i], bias, all);
++            asc_select(e, alt, e, escaped);
++
++            vector_uint8_t lo, hi, parity, a, b;
++            asc_shiftright_scalar(lo, e, 1, all);
++            asc_xor(lo, lo, diff, all);
++            asc_and(lo, lo, low7, all);
++            asc_shiftleft_scalar(parity, e, 7, all);
++            asc_or(lo, lo, parity, all);
++            asc_xor(hi, lo, diff, all);
++            asc_intlv(a, b, lo, hi);
++            asc_storealign(out + (2*i)*L, a, all);
++            asc_storealign(out + (2*i+1)*L, b, all);
++        }
++    }
++}
++
++} // namespace deep_gemm::mega_moe::wire
++
++namespace deep_gemm::mega_moe::wire {
++__simd_vf__ inline void verbatim(__ubuf__ uint16_t* src, __ubuf__ uint16_t* dst) {
++    const auto all = asc_create_mask_b16(PAT_ALL);
++    for (uint32_t i = 0; i < 5120; i += 128) {
++        vector_uint16_t v;
++        asc_loadalign(v, src + i);
++        asc_storealign(dst + i, v, all);
++    }
++}
++}
++
+ 
+ namespace deep_gemm::mega_moe::async_mega_ffn {
+ using namespace split;
+@@ -453,7 +719,16 @@
+     #pragma unroll
+     for (uint32_t m = 0; m < width; ++m) {
+         const uint32_t src = member_lane<Group>(selection, m);
+-        sources[m] = peer(sym, src / kSlots) + slot_offset(src % kSlots);
++        uint32_t index = src / kSlots;
++#if defined(AFD_DG_DUAL_MTE) && !AFD_DG_URMA_COMBINE
++        // The same vector core pulls and returns its rows. Each locality domain
++        // sends half its cores through each alias. No change to the ring or fences.
++        if constexpr (Group == 1) {
++            if (core_idx % kNumAICoresPerDomain >= kNumAICoresPerDomain / 2)
++                index += kWorld;
++        }
++#endif
++        sources[m] = peer(sym, index) + slot_offset(src % kSlots);
+         inputs[m] = inbox<Group>(local_base(sym), src);
+     }
+     constexpr auto& kConfig = kWorkspace.config;
+@@ -489,9 +764,31 @@
+     }
+     jetty.begin_stage(queue->head);
+ #else
+-    constexpr ub_ptr<bfloat16_t> ub_push_token(1, kConfig.hidden, ub_progress_delta.offset(1));
++    // The 64B header lives inside unused slot capacity. The shared term
++    // always starts at the old offset. Do not use the format beyond this limit.
++    constexpr uint32_t kHeader = 32, kBody = 3680;
++    constexpr uint32_t kFrame = kHeader + kHidden;
++    constexpr uint32_t kBound = kCapacity / 2;
++    static_assert(kCapacity == 65536 && kHidden == 5120 && kMergeCapacity == 1);
++    static_assert(static_cast<uint64_t>((kTopK - 1) * kCapacity + kBound) * kFrame
++                  <= static_cast<uint64_t>(kTopK) * kCapacity * kHidden);
++    const bool framed = num_tokens >= 4096 && num_tokens <= kBound;
++    static_assert(width == 1 && Group == 1);
++    constexpr ub_ptr<bfloat16_t> ub_push_token(1, kFrame + kHeader + kBody, ub_progress_delta.offset(1));
+     constexpr uint32_t num_push_stages = (UBSizeBytes - ub_push_token.addr) / ub_push_token.size_per_stage();
+     static_assert(num_push_stages >= 3 && num_push_stages <= kNumPushStages);
++    constexpr PipeEvent<PIPE_MTE2, PIPE_V> kToPack{4};
++    constexpr PipeEvent<PIPE_V, PIPE_S> kPackDone{4};
++    // Clear padding. The raw header is constant, the packed validity flag is
++    // rewritten by every encode. No uninitialised payload is sent.
++    for (uint32_t s = 0; s < num_push_stages; ++s) {
++        auto words = reinterpret_cast<__ubuf__ uint16_t*>(ub_push_token[s].ptr());
++        for (uint32_t i = 0; i < kHeader; ++i) {
++            words[i] = i == 0;
++            words[kFrame + i] = 0;
++        }
++    }
++    asc_sync_data_barrier(DSB_UB);
+ #endif
+     const uint32_t num_shared_m_blocks = kHasSharedExperts ? ceil_div(num_tokens, BLOCK_M) : 0;
+ 
+@@ -532,6 +829,7 @@
+ 
+         uint32_t expert_m_begin;
+         uint32_t prefix[width];
++        uint32_t response_start = 0;
+         uint32_t src_m_stride = 1;
+         uint32_t src_m_idx = 0;
+         uint32_t src_m_step = 0;
+@@ -571,6 +869,9 @@
+             }
+ 
+             pull.valid_m = pull.expert.advance_to(buffer, pull.pool_block_idx, &pull.expert_m_begin);
++            if (framed && pull.expert_m_begin == 0)
++                pull.response_start = static_cast<uint32_t>(asc_load_dev(
++                    &inputs[0]->record[pull.expert.local_expert_idx][kRoutes - 1]));
+             if constexpr (width > 1) {
+                 const auto ends = kWorkspace.expert_src_m_end.get_ptr(
+                     buffer, pull.expert.local_expert_idx * kConfig.src_m_end_gm_stride);
+@@ -643,7 +944,8 @@
+                           kConfig.num_input_sf_pairs * sizeof(int16_t), kWriteThroughShare);
+             notify<PIPE_MTE3, PIPE_MTE2>(kPullEmpty, stage_idx);
+ 
+-            const uint64_t combine_m_idx = kConfig.get_combine_m_idx(token_topk_idx % kConfig.num_topk, src_token_idx);
++            const uint64_t combine_m_idx = framed ? pull.response_start + merged_row
++                : kConfig.get_combine_m_idx(token_topk_idx % kConfig.num_topk, src_token_idx);
+ 
+             // Copy route weights as FP32 bits while DMA runs
+             asc_store_dev(kWorkspace.routed.topk_weights.template get_ptr<uint32_t>(buffer, pool_m_idx), static_cast<uint32_t>(token_metadata >> 32));
+@@ -843,18 +1145,46 @@
+             const uint32_t stage_idx = push.stage_idx;
+             if (++ push.stage_idx == num_push_stages)
+                 push.stage_idx = 0;
+-            // Load a BF16 output row
++            // Lock reuse across the full local read, vector pack and remote post.
++            auto raw = ub_push_token[stage_idx].ptr();
++            auto packed = raw + kFrame;
+             asc_lock(PIPE_MTE2, stage_idx);
+-            copy_gm_to_ub(ub_push_token[stage_idx], src,
+-                          kConfig.hidden * sizeof(bfloat16_t), asc_load_l2_cache_mode::NOTALLOC_DROP);
++            copy_gm_to_ub(raw + kHeader, src, 1, kHidden,
++                          kHidden * sizeof(bfloat16_t), asc_load_l2_cache_mode::NOTALLOC_DROP);
+             asc_unlock(PIPE_MTE2, stage_idx);
+-
+-            const auto dst = kA.combine_input.get_ptr(width == 1 ? sources[0] : sources[combine_metadata >> 24], static_cast<uint64_t>(combine_m_idx) * kHidden);
+-
+-            // Push the BF16 row to its source rank through the mapped UBMEM address
++            uint32_t length = kHidden;
++            auto selected = raw + kHeader;
++            if (framed) {
++                notify<PIPE_MTE2, PIPE_V>(kToPack);
++                wait<PIPE_MTE2, PIPE_V>(kToPack);
++                wire::encode(reinterpret_cast<__ubuf__ uint16_t*>(raw + kHeader),
++                             reinterpret_cast<__ubuf__ uint16_t*>(packed + kHeader),
++                             reinterpret_cast<__ubuf__ uint16_t*>(packed));
++                notify<PIPE_V, PIPE_S>(kPackDone);
++                wait<PIPE_V, PIPE_S>(kPackDone);
++                asc_sync_data_barrier(DSB_UB);
++                const bool fallback = *reinterpret_cast<__ubuf__ volatile uint16_t*>(packed) != 0;
++                length = fallback ? kFrame : kHeader + kBody;
++                selected = fallback ? raw : packed;
++            }
++            constexpr uint32_t kFront = kHeader + kBody;
++            constexpr uint32_t kRest = kHidden - kBody;
++            const auto dst = kA.combine_input.get_ptr(sources[0],
++                static_cast<uint64_t>(combine_m_idx) * (framed ? kFront : kHidden));
+             asc_lock(PIPE_MTE3, stage_idx);
+-            copy_ub_to_gm(dst, ub_push_token[stage_idx].ptr(), 1, kConfig.hidden,
+-                          kConfig.hidden * sizeof(bfloat16_t), asc_store_l2_cache_mode::NOTALLOC_CLEAN);
++            if (framed) {
++                copy_ub_to_gm(dst, selected, 1, kFront, kFront * sizeof(bfloat16_t),
++                              asc_store_l2_cache_mode::NOTALLOC_CLEAN);
++                if (length == kFrame) {
++                    const uint64_t tail = static_cast<uint64_t>(kRoutes / 2) * kFront +
++                                          static_cast<uint64_t>(combine_m_idx) * (kRest + 32);
++                    copy_ub_to_gm(kA.combine_input.get_ptr(sources[0], tail), selected + kFront, 1, kRest,
++                                  kRest * sizeof(bfloat16_t), asc_store_l2_cache_mode::NOTALLOC_CLEAN);
++                }
++            } else {
++                copy_ub_to_gm(dst, selected, 1, kHidden, kHidden * sizeof(bfloat16_t),
++                              asc_store_l2_cache_mode::NOTALLOC_CLEAN);
++            }
+             asc_unlock(PIPE_MTE3, stage_idx);
+ #endif
+         }
+diff --git a/csrc/npu/deep_gemm/afd_deep_gemm/include/deep_gemm/comm/async_attn_send_bucket.hpp b/csrc/npu/deep_gemm/afd_deep_gemm/include/deep_gemm/comm/async_attn_send_bucket.hpp
+new file mode 100644
+--- /dev/null
++++ b/csrc/npu/deep_gemm/afd_deep_gemm/include/deep_gemm/comm/async_attn_send_bucket.hpp
+@@ -0,0 +1,232 @@
++#pragma once
++
++#include <deep_gemm/ascend.hpp>
++#include <deep_gemm/layout/async_mega.hpp>
++#include <simt_api/common_functions.h>
++#include <simt_api/device_functions.h>
++#include <utils/debug/asc_assert.h>
++
++namespace deep_gemm::mega_moe::async_attn_send::bucket {
++using namespace split;
++
++constexpr uint32_t kMinTokens = 4096;
++constexpr uint32_t kThreads = layout::kNumDispatchThreads;
++constexpr uint32_t kWarp = 32;
++constexpr uint32_t kExpertsPerCore = kExperts / kNumAIVs;
++constexpr uint32_t kStripe = (kRoutes + kNumAIVs - 1) / kNumAIVs;
++constexpr uint32_t kGrid = kNumAIVs * kExperts;
++constexpr uint32_t kOrdinalBits = 20;
++constexpr uint32_t kOrdinalMask = (1u << kOrdinalBits) - 1;
++constexpr uint32_t kMasked = ~0u;
++static_assert(kNumAIVs == 2 * kWarp && kExperts == 384 && kThreads == 512);
++static_assert(kOwners == 4 && kExpertsPerCore * kNumAIVs == kExperts);
++static_assert(kRoutes <= kOrdinalMask && kExperts < (1u << (32 - kOrdinalBits)));
++static_assert(2 * kGrid * sizeof(uint32_t) <= uint64_t{kRoutes} * kHidden * sizeof(uint16_t));
++
++// Word offsets in one UB allocation shared by the three VFs. Prefix can
++// overwrite the counts and warp sums, but the bucket starts and ordinals live on.
++constexpr uint32_t kWarpSums = kExperts;
++constexpr uint32_t kStartAt = kWarpSums + kWarp;
++constexpr uint32_t kValid = kStartAt + kExperts;
++constexpr uint32_t kLocalIndex = kValid + kWarp;
++constexpr uint32_t kDestination = kLocalIndex + kStripe;
++constexpr uint32_t kPosition = kDestination + kStripe;
++constexpr uint32_t kWeight = kPosition + kStripe;
++constexpr uint32_t kGlobal = kWeight + kStripe;
++constexpr uint32_t kWorkWords = kGlobal + kExperts;
++static_assert((2*kGrid + kExperts) * sizeof(uint32_t) <= uint64_t{kRoutes}*kHidden*2);
++static_assert(kWorkWords * sizeof(uint32_t) <= UBSizeBytes);
++
++__simt_callee__ __aicore__ inline uint32_t inclusive(uint32_t x, uint32_t lane) {
++    #pragma unroll
++    for (uint32_t distance = 1; distance < kWarp; distance *= 2) {
++        const uint32_t lower = asc_shfl_up(x, distance);
++        if (lane >= distance)
++            x += lower;
++    }
++    return x;
++}
++
++// Split flattened TopK positions across cores. Each occurrence gets a unique
++// ordinal, even when one token selects the same expert more than once.
++__simt_vf__ __aicore__ __launch_bounds__(kThreads)
++inline void histogram(GM buffer, __gm__ uint32_t* scratch, __ubuf__ uint32_t* work,
++                      uint32_t tokens, uint32_t core) {
++    const uint32_t tid = threadIdx.x;
++    if (tid < kExperts)
++        work[tid] = 0;
++    asc_syncthreads();
++    const uint32_t begin = tokens * kTopK * core / kNumAIVs;
++    const uint32_t end = tokens * kTopK * (core + 1) / kNumAIVs;
++    for (uint32_t pos = begin + tid; pos < end; pos += kThreads) {
++        const int64_t id = *kA.input.topk_idx.get_ptr(buffer, pos);
++        assert(id == -1 || (id >= 0 && id < kExperts));
++        uint32_t code = kMasked;
++        if (static_cast<uint64_t>(id) < kExperts) {
++            const uint32_t expert = static_cast<uint32_t>(id);
++            const uint32_t ordinal = asc_atomic_add(work + expert, 1u);
++            code = (expert << kOrdinalBits) | ordinal;
++        }
++        work[kLocalIndex + pos - begin] = code;
++    }
++    asc_syncthreads();
++    const uint32_t count = tid < kExperts ? work[tid] : 0u;
++    if (tid < kExperts)
++        asc_stcg(scratch + core * kExperts + tid, count);
++
++    // Scan local counts for the UB buckets. Inactive lanes contribute zero.
++    const uint32_t lane = tid % kWarp;
++    const uint32_t sum = inclusive(count, lane);
++    if (lane == kWarp - 1)
++        work[kWarpSums + tid / kWarp] = sum;
++    asc_syncthreads();
++    if (tid < kWarp) {
++        const uint32_t subtotal = tid < kThreads / kWarp ? work[kWarpSums + tid] : 0u;
++        const uint32_t base = inclusive(subtotal, tid) - subtotal;
++        if (tid < kThreads / kWarp)
++            work[kWarpSums + tid] = base;
++    }
++    asc_syncthreads();
++    if (tid < kExperts) {
++        const uint32_t cursor = work[kWarpSums + tid / kWarp] + sum;
++        work[kStartAt + tid] = cursor - count;
++        if (tid == kExperts - 1)
++            work[kValid] = cursor;
++    }
++    asc_syncthreads();
++    asc_threadfence();
++}
++
++// Each core scans six experts across all input stripes. Transpose in UB so
++// the two warps for an expert see consecutive stripe counts.
++__simt_vf__ __aicore__ __launch_bounds__(kThreads)
++inline void prefix(__gm__ uint32_t* scratch, __ubuf__ uint32_t* work, uint32_t core,
++                   __gm__ Inbox* f0, __gm__ Inbox* f1, __gm__ Inbox* f2, __gm__ Inbox* f3) {
++    const uint32_t tid = threadIdx.x;
++    const uint32_t stripe = tid / kExpertsPerCore;
++    const uint32_t within = tid % kExpertsPerCore;
++    const uint32_t cell = stripe * kExperts + core * kExpertsPerCore + within;
++    const uint32_t transposed = within * kNumAIVs + stripe;
++    if (tid < kExperts)
++        work[transposed] = asc_ldcg(scratch + cell);
++    asc_syncthreads();
++
++    const uint32_t offset = tid % kNumAIVs;
++    const uint32_t value = tid < kExperts ? work[tid] : 0u;
++    const uint32_t sum = inclusive(value, tid % kWarp);
++    if (tid < kExperts && offset == kWarp - 1)
++        work[kWarpSums + tid / kNumAIVs] = sum;
++    asc_syncthreads();
++    if (tid < kExperts) {
++        const uint32_t through = sum + (offset >= kWarp ? work[kWarpSums + tid / kNumAIVs] : 0u);
++        work[tid] = through - value;
++        if (offset == kNumAIVs - 1) {
++            const uint32_t expert = core * kExpertsPerCore + tid / kNumAIVs;
++            const uint32_t owner = expert / kLocal;
++            auto remote = owner < 2 ? (owner == 0 ? f0 : f1) : (owner == 2 ? f2 : f3);
++            asc_stcg(&remote->count[expert % kLocal], through);
++            asc_stcg(scratch + 2 * kGrid + expert, through);
++        }
++    }
++    asc_syncthreads();
++    if (tid < kExperts)
++        asc_stcg(scratch + kGrid + cell, work[transposed]);
++    asc_threadfence();
++}
++
++__simt_vf__ __aicore__ __launch_bounds__(kThreads)
++inline void scatter(GM buffer, __gm__ uint32_t* scratch, __ubuf__ uint32_t* work,
++                    uint32_t tokens, uint32_t core,
++                    __gm__ Inbox* f0, __gm__ Inbox* f1, __gm__ Inbox* f2, __gm__ Inbox* f3) {
++    const uint32_t tid = threadIdx.x;
++    if (tid < kExperts)
++        work[tid] = asc_ldcg(scratch + kGrid + core * kExperts + tid);
++    asc_syncthreads();
++    // Prefix of 384 expert counts, local to this A, over all four owners.
++    if (tokens <= kCapacity / 2) {
++        const uint32_t value = tid < kExperts ? asc_ldcg(scratch + 2 * kGrid + tid) : 0u;
++        const uint32_t lane = tid % kWarp;
++        const uint32_t sum = inclusive(value, lane);
++        if (lane == kWarp - 1)
++            work[kWarpSums + tid / kWarp] = sum;
++        asc_syncthreads();
++        if (tid < kWarp) {
++            const uint32_t subtotal = tid < kThreads/kWarp ? work[kWarpSums + tid] : 0u;
++            const uint32_t prefix = inclusive(subtotal, tid) - subtotal;
++            if (tid < kThreads/kWarp)
++                work[kWarpSums + tid] = prefix;
++        }
++        asc_syncthreads();
++        if (tid < kExperts) {
++            const uint32_t start = work[kWarpSums + tid / kWarp] + sum - value;
++            work[kGlobal + tid] = start;
++            if (core == 0) {
++                // At most kRoutes / 2 records in any expert, even all duplicates.
++                const uint32_t owner = tid / kLocal;
++                auto remote = owner < 2 ? (owner == 0 ? f0 : f1) : (owner == 2 ? f2 : f3);
++                asc_stcg(&remote->record[tid % kLocal][kRoutes - 1], static_cast<uint64_t>(start));
++            }
++        }
++        asc_syncthreads();
++    }
++    const uint32_t begin = tokens * kTopK * core / kNumAIVs;
++    const uint32_t end = tokens * kTopK * (core + 1) / kNumAIVs;
++    for (uint32_t pos = begin + tid; pos < end; pos += kThreads) {
++        const uint32_t code = work[kLocalIndex + pos - begin];
++        if (code == kMasked) {
++            asc_stcg(kA.token_dst_metadata.get_ptr(buffer, pos), ~0u);
++            continue;
++        }
++        const uint32_t expert = code >> kOrdinalBits;
++        const uint32_t local = code & kOrdinalMask;
++        const uint32_t ordinal = work[expert] + local;
++        const uint32_t weight = *kA.input.topk_weights.get_ptr<uint32_t>(buffer, pos);
++        const uint32_t mapped = tokens <= kCapacity / 2 ? work[kGlobal + expert] + ordinal : 0u;
++        asc_stcg(kA.token_dst_metadata.get_ptr(buffer, pos), mapped);
++        const uint32_t i = work[kStartAt + expert] + local;
++        work[kDestination + i] = (expert << kOrdinalBits) | ordinal;
++        work[kPosition + i] = pos;
++        work[kWeight + i] = weight;
++    }
++    asc_syncthreads();
++
++    // Preserve the wire format: FP32 weight bits and the original TopK position.
++    const uint32_t n = work[kValid];
++    for (uint32_t i = tid; i < n; i += kThreads) {
++        const uint32_t code = work[kDestination + i];
++        const uint32_t expert = code >> kOrdinalBits;
++        const uint32_t ordinal = code & kOrdinalMask;
++        const uint32_t owner = expert / kLocal;
++        auto remote = owner < 2 ? (owner == 0 ? f0 : f1) : (owner == 2 ? f2 : f3);
++        asc_stcg(&remote->record[expert % kLocal][ordinal],
++                 (uint64_t{work[kWeight + i]} << 32) | work[kPosition + i]);
++    }
++    asc_threadfence();
++}
++
++__aicore__ __forceinline__ void build_metadata(layout::SymBuffer sym, uint32_t slot, uint32_t lane,
++                                              uint32_t tokens, uint32_t core) {
++    // Slot acquisition waits for its previous Recv. Until the caller publishes
++    // this ticket, the first two grids of the slot's return area are scratch.
++    const auto buffer = local_base(sym) + slot_offset(slot);
++    auto scratch = reinterpret_cast<__gm__ uint32_t*>(kA.combine_input.get_ptr(buffer));
++    alignas(32) __ubuf__ uint32_t work[kWorkWords];
++    const auto threads = dim3(kThreads, 1, 1);
++    asc_vf_call<histogram>(threads, buffer, scratch, work, tokens, core);
++    constexpr uint32_t kCounted = 11;
++    asc_sync_inter_arrive(PIPE_V, kCounted);
++    asc_sync_inter_wait(PIPE_S, kCounted);
++    asc_sync_data_barrier(DSB_DDR);
++
++    const auto f0 = inbox<1>(peer(sym, kAttention), lane);
++    const auto f1 = inbox<1>(peer(sym, kAttention + 1), lane);
++    const auto f2 = inbox<1>(peer(sym, kAttention + 2), lane);
++    const auto f3 = inbox<1>(peer(sym, kAttention + 3), lane);
++    asc_vf_call<prefix>(threads, scratch, work, core, f0, f1, f2, f3);
++    constexpr uint32_t kScanned = 10;
++    asc_sync_inter_arrive(PIPE_V, kScanned);
++    asc_sync_inter_wait(PIPE_S, kScanned);
++    asc_sync_data_barrier(DSB_DDR);
++    asc_vf_call<scatter>(threads, buffer, scratch, work, tokens, core, f0, f1, f2, f3);
++}
++} // namespace deep_gemm::mega_moe::async_attn_send::bucket
+--- a/csrc/npu/deep_gemm/afd_deep_gemm/include/deep_gemm/layout/async_capacity.hpp
++++ b/csrc/npu/deep_gemm/afd_deep_gemm/include/deep_gemm/layout/async_capacity.hpp
+@@ -3,7 +3,7 @@
+ 
+ namespace deep_gemm::mega_moe::split {
+ // build_sweep.sh supplies a larger limit in a separate host/device source tree.
+-constexpr uint32_t kCapacity = 4096;
++constexpr uint32_t kCapacity = 65536;
+ // Zero selects fixed-count standalone launches. VA035 builds set the exact
+ // token ceiling separately from the rounded physical row capacity per slot.
+ constexpr uint32_t kMaxMbt = 0;
+--- a/csrc/npu/deep_gemm/afd_deep_gemm/mega/async_mega.py
++++ b/csrc/npu/deep_gemm/afd_deep_gemm/mega/async_mega.py
+@@ -112,6 +112,12 @@
+             if transport in COMBINE_TRANSPORTS
+             else 0,
+         ]
++        # Use the same process-lifetime value as registration and JIT. Keep
++        # the four-field wire format for both HCCL and union_store.
++        dual = _C._dual_mte_mode()
++        if dual != 0:
++            compatible = dual == 1 and width == 1 and transport == "mte"
++            config[-1] = len(COMBINE_TRANSPORTS) + 1 if compatible else 0
+         self.union_store = union_store
+         backend = group._get_backend(torch.device("npu"))
+         if union_store is None:
+@@ -135,7 +141,8 @@
+                 "Ranks must agree on AFD_DG_FFN_PROFILE, attn_ranks_per_dp (1/2/4), "
+                 f"AFD_DG_SOURCE_ORDER {SOURCE_ORDERS}, "
+                 f"AFD_DG_COMBINE_TRANSPORT {COMBINE_TRANSPORTS}, "
+-                f"got {width}/{source_order}/{transport}: {agreed}"
++                "AFD_DG_DUAL_MTE (0/1, enabled only for CP1 MTE), "
++                f"got {width}/{source_order}/{transport}/{dual}: {agreed}"
+             )
+         self.source_order = source_order
+         self.combine_transport = transport
+--- a/csrc/npu/deep_gemm/csrc/apis/async_attn_send.hpp
++++ b/csrc/npu/deep_gemm/csrc/apis/async_attn_send.hpp
+@@ -10,7 +10,7 @@
+         ep.check_ticket(slot, tag);
+     else
+         DJ_HOST_ASSERT(ep.rank < split::kAttention && slot == 0);
+-    launch_async_attn_send(ep.width, ep.address(), slot, tag);
++    launch_async_attn_send(ep.width, ep.address(), slot, tag, ep.combine_channels != nullptr);
+ }
+ 
+ } // namespace deep_gemm::mega_moe::async_attn_send
+--- a/csrc/npu/deep_gemm/csrc/apis/async_common.hpp
++++ b/csrc/npu/deep_gemm/csrc/apis/async_common.hpp
+@@ -33,7 +33,8 @@
+     }
+ 
+     Endpoint(uint32_t rank, const std::string& name, float clamp, uint32_t width):
+-        rank(rank), width(width), handle(rank, kWorld, name, kBytes), clamp(static_cast<float>(c10::BFloat16(clamp))) {
++        rank(rank), width(width), handle(rank, kWorld, name, kBytes, async_dual_mte(width)),
++        clamp(static_cast<float>(c10::BFloat16(clamp))) {
+         DJ_HOST_ASSERT(valid_width(width));
+         DJ_HOST_ASSERT(std::isfinite(clamp) && clamp >= 0);
+     }
+--- a/csrc/npu/deep_gemm/csrc/apis/async_mega.hpp
++++ b/csrc/npu/deep_gemm/csrc/apis/async_mega.hpp
+@@ -25,12 +25,13 @@
+     m.attr("_async_return_on_idle") = kReturnOnIdle;
+     m.attr("_async_workspace_bytes") = py::make_tuple(kABytes, kFBytes<1>, kFBytes<2>, kFBytes<4>);
+     m.def("_async_ticket", &ticket);
++    m.def("_dual_mte_mode", &dual_mte_mode);
+     m.def("_precompile_async", [](const std::string& version, const std::string& root, int arch, uint32_t width, bool urma, bool profile) {
+         DJ_HOST_ASSERT(arch > 0 && valid_width(width));
+         auto compiler = make_jit(version, root, arch);
+         py::dict entries;
+         for (const auto& [name, code] : {
+-                std::pair{"async_attn_send", async_attn_send_source(width)},
++                std::pair{"async_attn_send", async_attn_send_source(width, urma)},
+                 std::pair{"async_mega_ffn", async_mega_ffn_source(width, urma, profile)},
+                 std::pair{"async_attn_recv", async_attn_recv_source(width)}}) {
+             try {
+--- a/csrc/npu/deep_gemm/csrc/apis/mega_moe.hpp
++++ b/csrc/npu/deep_gemm/csrc/apis/mega_moe.hpp
+@@ -51,15 +51,24 @@
+     torch::Tensor buffer_offsets;
+     std::vector<int64_t> buffer_ptrs;
+ 
+-    SymmBuffer(uint32_t rank_idx, uint32_t num_ranks, const std::string& hccl_group_name, int64_t num_bytes) {
++    SymmBuffer(uint32_t rank_idx, uint32_t num_ranks, const std::string& hccl_group_name, int64_t num_bytes, bool paired = false) {
+         DJ_HOST_ASSERT(num_bytes > 0 and num_ranks > 0 and rank_idx < num_ranks);
+-        auto allocation = HCCLSymmetricBuffer::acquire(hccl_group_name, rank_idx, num_ranks, num_bytes);
++        auto allocation = HCCLSymmetricBuffer::acquire(hccl_group_name, rank_idx, num_ranks, num_bytes, paired);
+         int32_t device_idx;
+         DJ_ACL_CHECK(aclrtGetDevice(&device_idx));
+         const c10::Device device(c10::DeviceType::PrivateUse1, device_idx);
+         registration = allocation.get();
+         buffer_ptrs.assign(allocation->peer_ptrs.begin(), allocation->peer_ptrs.end());
+-        buffer_offsets = torch::tensor(buffer_ptrs, torch::TensorOptions().dtype(torch::kInt64)).sub_(buffer_ptrs[rank_idx]).to(device);
++        // Keep the public peer list unchanged. Only F needs four additional
++        // entries. The existing tensor capture owns them until stream retirement.
++        auto mapped = buffer_ptrs;
++        if (paired && rank_idx >= 4) {
++            for (uint32_t a = 0; a < 4; ++a) {
++                DJ_HOST_ASSERT(allocation->alternate[a]);
++                mapped.push_back(allocation->alternate[a]);
++            }
++        }
++        buffer_offsets = torch::tensor(mapped, torch::TensorOptions().dtype(torch::kInt64)).sub_(buffer_ptrs[rank_idx]).to(device);
+         buffer = torch::from_blob(allocation->buffer, {num_bytes}, [allocation, device, offsets = buffer_offsets](void*) {
+             // Wait for device work before the last owner returns the lease to the pool
+             const c10::DeviceGuard guard(device);
+--- a/csrc/npu/deep_gemm/csrc/backends/hccl.hpp
++++ b/csrc/npu/deep_gemm/csrc/backends/hccl.hpp
+@@ -1,6 +1,7 @@
+ #pragma once
+ 
+ #include <atomic>
++#include <cstdlib>
+ #include <cstdint>
+ #include <memory>
+ #include <mutex>
+@@ -27,11 +28,36 @@
+ 
+ namespace deep_gemm {
+ 
++// The whole process group must use the same setting before the first registration.
++// The flag is immutable for the lifetime of the HCCL channel and the JIT cache.
++inline int dual_mte_mode() {
++    static const int mode = [] {
++        const char* value = std::getenv("AFD_DG_DUAL_MTE");
++        if (value == nullptr || std::string(value) == "0")
++            return 0;
++        return std::string(value) == "1" ? 1 : -1;
++    }();
++    return mode;
++}
++
++inline bool async_dual_mte(uint32_t width) {
++    return dual_mte_mode() == 1 && width == 1;
++}
++
++template<class Descriptor>
++inline void set_mte_path(Descriptor& desc, uint8_t path) {
++    if constexpr (requires { desc.ubMemAttr.pathMode; })
++        desc.ubMemAttr.pathMode = path;
++    else
++        DJ_HOST_ASSERT(false, "AFD_DG_DUAL_MTE requires UB_MEM pathMode");
++}
++
+ // Leases one process-lifetime HCCL-registered segment and resolves every peer's UBMEM VA
+ class HCCLSymmetricBuffer {
+ public:
+     void* buffer = nullptr;
+     std::vector<uint64_t> peer_ptrs;
++    std::vector<uint64_t> alternate;
+     std::unique_ptr<UrmaChannels> urma;
+ 
+ private:
+@@ -60,7 +86,7 @@
+         const std::string& group_name,
+         uint32_t rank_idx,
+         uint32_t num_ranks,
+-        uint64_t num_bytes) {
++        uint64_t num_bytes, bool paired = false) {
+         DJ_HOST_ASSERT(num_bytes > 0);
+         DJ_HOST_ASSERT(num_ranks > 0 and rank_idx < num_ranks);
+ 
+@@ -70,6 +96,11 @@
+         std::lock_guard lock(pool.mutex);
+         HCCLSymmetricBuffer* selected = nullptr;
+         for (auto candidate : pool.buffers) {
++            // HCCL can reuse channels by endpoint and slot, independent of the path.
++            // Never upgrade a prior single mapping in place or downgrade a paired one.
++            if (candidate->comm == comm && candidate->group_name == group_name)
++                DJ_HOST_ASSERT(paired == !candidate->alternate.empty(),
++                               "Use a fresh process group when changing UB_MEM mapping mode");
+             if (candidate->leased or candidate->group_name != group_name or candidate->comm != comm or
+                 candidate->rank_idx != rank_idx or candidate->num_ranks != num_ranks or
+                 candidate->num_bytes < num_bytes)
+@@ -78,7 +109,7 @@
+                 selected = candidate;
+         }
+         if (selected == nullptr) {
+-            selected = new HCCLSymmetricBuffer(group_name, comm, rank_idx, num_ranks, num_bytes);
++            selected = new HCCLSymmetricBuffer(group_name, comm, rank_idx, num_ranks, num_bytes, paired);
+             pool.buffers.push_back(selected);
+         } else {
+             DJ_ACL_CHECK(aclrtMemset(selected->buffer, num_bytes, 0, num_bytes));
+@@ -103,7 +134,7 @@
+         HcclComm comm,
+         uint32_t rank_idx,
+         uint32_t num_ranks,
+-        uint64_t num_bytes):
++        uint64_t num_bytes, bool paired):
+         peer_ptrs(num_ranks, 0),
+         group_name(group_name),
+         comm(comm),
+@@ -134,12 +165,29 @@
+         const uint32_t layer = layers[1];
+ 
+         std::vector<HcclChannelDesc> descriptors;
+-        descriptors.reserve(num_ranks - 1);
++        descriptors.reserve((paired ? 2u : 1u) * (num_ranks - 1));
++        if (paired) {
++            DJ_HOST_ASSERT(num_ranks == 8);
++            alternate.resize(num_ranks);
++        }
+         for (uint32_t peer_rank_idx = 0; peer_rank_idx < num_ranks; ++peer_rank_idx) {
+             if (peer_rank_idx == rank_idx)
+                 continue;
+             descriptors.push_back(make_peer_descriptor(
+                 comm, layer, rank_idx, peer_rank_idx, &memory_handle));
++            if (paired) {
++                constexpr uint32_t attention = 4;
++                // The primary mapping carries control, including completion flags.
++                set_mte_path(descriptors.back(), 1);
++                if ((rank_idx < attention) != (peer_rank_idx < attention)) {
++                    // One acquire, two slots, one registered window. Only F needs a
++                    // multi-path alias. A keeps both slots on the primary route.
++                    auto second = descriptors.back();
++                    if (rank_idx >= attention)
++                        set_mte_path(second, 2);
++                    descriptors.push_back(second);
++                }
++            }
+         }
+ 
+         std::vector<ChannelHandle> channels(descriptors.size(), 0);
+@@ -166,8 +214,16 @@
+                 if (memory_tags[memory_idx] == nullptr or memory_tag != memory_tags[memory_idx])
+                     continue;
+                 DJ_HOST_ASSERT(remote_memories[memory_idx].size == num_bytes);
+-                peer_ptrs[descriptors[idx].remoteRank] =
+-                    reinterpret_cast<uint64_t>(remote_memories[memory_idx].addr);
++                const auto peer = descriptors[idx].remoteRank;
++                const uint64_t addr = reinterpret_cast<uint64_t>(remote_memories[memory_idx].addr);
++                if (paired && idx > 0 && descriptors[idx-1].remoteRank == peer) {
++                    DJ_HOST_ASSERT(channels[idx] != channels[idx-1]);
++                    if (rank_idx >= 4)
++                        DJ_HOST_ASSERT(addr && addr != peer_ptrs[peer], "Expected a second UB_MEM address");
++                    alternate[peer] = addr;
++                } else {
++                    peer_ptrs[peer] = addr;
++                }
+                 found = true;
+                 break;
+             }
+--- a/csrc/npu/deep_gemm/csrc/jit_kernels/async_attn_send.hpp
++++ b/csrc/npu/deep_gemm/csrc/jit_kernels/async_attn_send.hpp
+@@ -2,21 +2,25 @@
+ 
+ #include <deep_gemm/layout/async_mega.hpp>
+ #include "../jit/jit.hpp"
++#include "../backends/hccl.hpp"
+ 
+ namespace deep_gemm {
+ 
+-static std::string async_attn_send_source(uint32_t width) {
+-    return fmt::format(R"(
++static std::string async_attn_send_source(uint32_t width, bool urma) {
++    const auto code = fmt::format(R"(
+ #include <deep_gemm/async_attn_send.hpp>
+ 
+ static void __instantiate() {{
+     auto p = reinterpret_cast<void*>(&deep_gemm::mega_moe::async_attn_send::async_attn_send_impl<{}>);
+ }}
+ )", width);
++    if (!urma && async_dual_mte(width))
++        return "#define AFD_DG_DUAL_MTE 1\n" + code;
++    return code;
+ }
+ 
+-static void launch_async_attn_send(uint32_t width, mega_moe::layout::SymBuffer sym, uint32_t slot, uint64_t tag) {
+-    const auto code = async_attn_send_source(width);
++static void launch_async_attn_send(uint32_t width, mega_moe::layout::SymBuffer sym, uint32_t slot, uint64_t tag, bool urma) {
++    const auto code = async_attn_send_source(width, urma);
+     if (runtime->get_dry_run()) {
+         jit->compile_without_load("async_attn_send", code);
+         return;
+--- a/csrc/npu/deep_gemm/csrc/jit_kernels/async_mega_ffn.hpp
++++ b/csrc/npu/deep_gemm/csrc/jit_kernels/async_mega_ffn.hpp
+@@ -2,11 +2,12 @@
+ 
+ #include <deep_gemm/layout/async_mega.hpp>
+ #include "../jit/jit.hpp"
++#include "../backends/hccl.hpp"
+ 
+ namespace deep_gemm {
+ 
+ static std::string async_mega_ffn_source(uint32_t width, bool urma, bool profile) {
+-    return fmt::format(R"(
++    const auto code = fmt::format(R"(
+ #define AFD_DG_URMA_COMBINE {}
+ #define AFD_DG_FFN_PROFILE {}
+ #include <deep_gemm/async_mega_ffn.hpp>
+@@ -15,6 +16,9 @@
+     auto p = reinterpret_cast<void*>(&deep_gemm::mega_moe::async_mega_ffn::async_mega_ffn_impl<{}>);
+ }}
+ )", urma ? 1 : 0, profile ? 1 : 0, width);
++    if (!urma && async_dual_mte(width))
++        return "#define AFD_DG_DUAL_MTE 1\n" + code;
++    return code;
+ }
+ 
+ static void launch_async_mega_ffn(uint32_t width, mega_moe::layout::SymBuffer sym, int64_t* table, uint32_t layers,

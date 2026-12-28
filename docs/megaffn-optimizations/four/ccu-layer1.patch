@@ -1,0 +1,13 @@
+--- a/csrc/npu/deep_gemm/aicpu/ccu.cpp
++++ b/csrc/npu/deep_gemm/aicpu/ccu.cpp
+@@ -92,9 +92,9 @@
+     auto& h=svc.links[slot];
+     h.thread=thread;
+     CommLink* links=nullptr;
+     uint32_t count=0;
+-    CHECK(HcclRankGraphGetLinks(comm,0,rank,other,&links,&count));
++    CHECK(HcclRankGraphGetLinks(comm,1,rank,other,&links,&count));
+     unsigned j=0;
+     while (j<count && links[j].linkAttr.linkProtocol!=COMM_PROTOCOL_UBC_CTP) ++j;
+     if (j==count) return -4;
+     HcclChannelDesc desc{};
